@@ -1,0 +1,486 @@
+#!/usr/bin/env bash
+# claude-sessions-list: print ONE line, a JSON array of
+#   {id, title, la, ctx_used, ctx_size,
+#    busy, turn_busy, agent_busy, fg_agent_busy, cmd_busy}
+# for the Claude desktop app's Code conversations that are NOT archived and
+# whose lastActivityAt is within the last 24 hours, newest first.
+#
+# Reads one JSON file per conversation from:
+#   <root>/<account>/<org>/local_<uuid>.json
+# The account/org ids are globbed, never hardcoded.
+#
+# ctx_used / ctx_size describe the newest assistant turn's context window usage,
+# read from that conversation's CLI transcript:
+#   <projects>/*/<transcript-id>.jsonl
+# where transcript-id is the conversation's lastAssistantCliSessionId (falling
+# back to cliSessionId). Both are null when there is no transcript or no
+# assistant line. See ctx_for / compute_ctx below.
+#
+# busy = turn_busy OR agent_busy OR fg_agent_busy OR cmd_busy. Each component is
+# emitted too (for debugging). A conversation C is busy when ANY holds:
+#   turn_busy      its own main turn is mid-stream: postTurnSummaryFor differs
+#                  from lastAssistantUuid (null counts as different) AND
+#                  interruptedAwaitingPerson is null. Computed from the session
+#                  JSON; replaces the old, unreliable la/te timing rule.
+#   agent_busy     a background subagent of C is still running (no time window).
+#                  There is a live Claude CLI process resuming one of C's ids,
+#                  and an unfinished agent-*.meta.json under its subagents dir
+#                  that survives the ghost guard (jsonl newer than the process
+#                  start) and the kill guard (its latest task-notification is not
+#                  a "was stopped by" that it never resumed from).
+#   fg_agent_busy  a foreground Agent tool_use in the running turn has no
+#                  matching tool_result yet (only checked while turn_busy).
+#   cmd_busy       a long-running command still holds an output file open under
+#                  the session's tasks dir.
+# Transcript (.jsonl) bodies are never read wholesale: ctx tails a bounded slice,
+# the kill guard greps for a task-id marker, fg_agent_busy tails the last lines.
+#
+# Robust by design: unreadable or partially written files are skipped, never
+# fatal. The script always prints a valid array ([] when nothing qualifies) and
+# exits 0.
+#
+# Roots (overridable, mainly for tests):
+#   arg 1 / CLAUDE_SESSIONS_ROOT   session JSON root (default the app location)
+#   CLAUDE_PROJECTS_ROOT           CLI transcripts root (default ~/.claude/projects)
+#   CLAUDE_SESSIONS_CACHE_DIR      ctx cache dir (default ~/.cache/claude-sessions)
+#   CLAUDE_TASKS_ROOT              long-command tasks root (default /tmp/claude-$(id -u))
+#   CLAUDE_PROC_FIXTURE            test only: a file of "resume_id start_epoch"
+#                                  lines used in place of the live /proc sweep
+set -u
+
+ROOT="${1:-${CLAUDE_SESSIONS_ROOT:-$HOME/.config/Claude/claude-code-sessions}}"
+PROJECTS_ROOT="${CLAUDE_PROJECTS_ROOT:-$HOME/.claude/projects}"
+CACHE_DIR="${CLAUDE_SESSIONS_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/claude-sessions}"
+TASKS_ROOT="${CLAUDE_TASKS_ROOT:-/tmp/claude-$(id -u)}"
+
+emit() { printf '%s\n' "$1"; }
+
+# Without jq, or without a root directory, there is nothing to report.
+if ! command -v jq >/dev/null 2>&1 || [ ! -d "$ROOT" ]; then
+  emit '[]'
+  exit 0
+fi
+
+# Best effort cache dir; disable caching (recompute every time) if unavailable.
+mkdir -p "$CACHE_DIR" 2>/dev/null || CACHE_DIR=""
+
+# Parse a transcript and echo "USED SIZE": two integers, or "null null" when
+# there is no usable assistant line. tail bounds the read to the last 300 lines
+# (spec), grep drops everything that is not an assistant line so jq parses only
+# a handful, and fromjson? per line tolerates a partially written final line.
+compute_ctx() {  # arg: transcript file path
+  local out
+  out=$(tail -n 300 "$1" 2>/dev/null \
+    | grep '"type":"assistant"' \
+    | jq -sRr '
+        ([ splits("\n")
+           | fromjson?
+           | objects
+           | select(.type == "assistant" and (.isSidechain != true)) ] | last) as $a
+        | if $a == null then "null null"
+          else
+            ($a.message.usage // {}) as $u
+            | (( ($u.input_tokens // 0)
+                 + ($u.cache_creation_input_tokens // 0)
+                 + ($u.cache_read_input_tokens // 0) ) | floor) as $used
+            | ($a.message.model // "") as $model
+            | (if $model == "claude-opus-5-5" then 1000000
+               elif $used > 200000 then 1000000
+               else 200000 end) as $size
+            | "\($used) \($size)"
+          end
+      ' 2>/dev/null)
+  if [ -n "$out" ]; then printf '%s' "$out"; else printf 'null null'; fi
+}
+
+# Echo "USED SIZE" for a conversation's transcript id (already validated to be
+# non-empty and glob-safe, ^[A-Za-z0-9-]+$). Caches by mtime+size so an unchanged
+# transcript is served from the cache without re-running jq; the active (growing)
+# transcript's size changes on every append, which invalidates its entry.
+ctx_for() {  # arg: transcript id
+  local tid="$1" tf="" m
+  for m in "$PROJECTS_ROOT"/*/"$tid".jsonl; do
+    if [ -f "$m" ]; then tf="$m"; break; fi
+  done
+  [ -n "$tf" ] || { printf 'null null'; return; }
+
+  if [ -n "$CACHE_DIR" ]; then
+    local key cf cached val
+    key=$(stat -c '%Y_%s' "$tf" 2>/dev/null) || key=""
+    cf="$CACHE_DIR/$tid"
+    if [ -n "$key" ] && [ -f "$cf" ]; then
+      cached=$(cat "$cf" 2>/dev/null)
+      if [ "${cached%% *}" = "$key" ]; then
+        printf '%s' "${cached#* }"   # strip the key, leaving "USED SIZE"
+        return
+      fi
+    fi
+    val=$(compute_ctx "$tf")
+    [ -n "$key" ] && printf '%s %s\n' "$key" "$val" > "$cf" 2>/dev/null
+    printf '%s' "$val"
+    return
+  fi
+
+  compute_ctx "$tf"
+}
+
+# One /proc walk for the whole run (agent_busy): a map of every live Claude CLI
+# process's --resume id to its start time (epoch seconds). A CLI process is one
+# whose argv[0] path contains "/claude-code/" and ends "/claude"; its start time
+# is field 22 of /proc/<pid>/stat (ticks since boot) converted via btime and
+# CLK_TCK. A resume id seen on several processes keeps the earliest start. The
+# test fixture CLAUDE_PROC_FIXTURE replaces the sweep with "resume_id start_epoch"
+# lines. Fills the global associative array PROC_START.
+declare -A PROC_START
+proc_sweep() {
+  PROC_START=()
+  if [ -n "${CLAUDE_PROC_FIXTURE:-}" ]; then
+    [ -f "$CLAUDE_PROC_FIXTURE" ] || return 0
+    local rid e
+    while read -r rid e; do
+      [[ -n "$rid" && "$rid" =~ ^[A-Za-z0-9-]+$ ]] || continue
+      [[ "$e" =~ ^[0-9]+$ ]] || continue
+      if [ -z "${PROC_START[$rid]:-}" ] || [ "$e" -lt "${PROC_START[$rid]}" ]; then
+        PROC_START[$rid]=$e
+      fi
+    done < "$CLAUDE_PROC_FIXTURE"
+    return 0
+  fi
+
+  # /proc has hundreds of entries; read each with shell builtins only (no per
+  # process subshell) or the walk dominates the run. read/mapfile from a file do
+  # not fork; the stderr redirect comes first so a process that vanished mid-walk
+  # cannot print an open error.
+  local btime tck p argv0 a rid statline starttime e want
+  local -a args sf
+  btime=""
+  while IFS= read -r a; do case "$a" in btime\ *) btime=${a#btime }; break ;; esac; done < /proc/stat
+  [[ "$btime" =~ ^[0-9]+$ ]] || return 0
+  tck=$(getconf CLK_TCK 2>/dev/null); [[ "$tck" =~ ^[0-9]+$ ]] || tck=100
+
+  for p in /proc/[0-9]*; do
+    IFS= read -rd '' argv0 2>/dev/null < "$p/cmdline" || continue
+    case "$argv0" in */claude-code/*) ;; *) continue ;; esac
+    case "$argv0" in */claude) ;; *) continue ;; esac
+    mapfile -d '' args 2>/dev/null < "$p/cmdline" || continue
+    rid=""; want=0
+    for a in "${args[@]}"; do
+      case "$a" in
+        --resume=*) rid=${a#--resume=}; break ;;
+        --resume) want=1 ;;
+        *) [ "$want" = 1 ] && { rid=$a; break; } ;;
+      esac
+    done
+    [[ -n "$rid" && "$rid" =~ ^[A-Za-z0-9-]+$ ]] || continue
+    IFS= read -r statline 2>/dev/null < "$p/stat" || continue
+    statline=${statline#*) }          # drop "pid (comm) "; comm may hold spaces
+    read -ra sf <<< "$statline"
+    starttime=${sf[19]}               # field 22 overall (starttime)
+    [[ "$starttime" =~ ^[0-9]+$ ]] || continue
+    e=$(( btime + starttime / tck ))
+    if [ -z "${PROC_START[$rid]:-}" ] || [ "$e" -lt "${PROC_START[$rid]}" ]; then
+      PROC_START[$rid]=$e
+    fi
+  done
+}
+
+# One /proc walk (cmd_busy): every path currently held open by one of the user's
+# processes that lives under some session's tasks dir. A long-running command
+# keeps its output file open there; resolve each /proc/<pid>/fd entry pointing
+# under <TASKS_ROOT>/*/tasks/ to its target path. A later per-session prefix test
+# says which conversation each belongs to. Done once, never per session.
+# Symlinked task entries (they point at subagent transcripts, outside tasks/)
+# never resolve here; the per-session test still requires a regular file.
+held_task_paths() {
+  [ -d "$TASKS_ROOT" ] || return 0
+  find /proc/[0-9]*/fd -maxdepth 1 -lname "$TASKS_ROOT/*/tasks/*" -printf '%l\n' 2>/dev/null \
+    | sort -u
+}
+
+# Echo the latest task-notification for a task-id on stdout as "ISO\tSTOPPED",
+# or nothing. Notices are lines of type "attachment" (text at .attachment.prompt)
+# or "user" (text at .message.content, string or array of {text}); other line
+# types that carry the marker (api-request-blob payloads, queue-operation
+# records) are not notices and are filtered out. STOPPED is "true" when this
+# task's notification block contains "was stopped by". Walks the file newest
+# first and returns the first real notice found.
+latest_notice() {  # transcript-file task-id
+  local f="$1" x="$2" line
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    printf '%s' "$line" | jq -er --arg x "$x" '
+      select(.type == "attachment" or .type == "user")
+      | (.timestamp // .attachment.timestamp // "") as $ts
+      | (if .type == "attachment" then (.attachment.prompt // "")
+         else (.message.content
+               | if type == "string" then .
+                 elif type == "array" then ([ .[]?.text // "" ] | join(" "))
+                 else "" end)
+         end) as $txt
+      | (($txt | capture("(?s)<task-id>" + $x + "</task-id>(?<b>.*?)</task-notification>").b) // $txt) as $block
+      | "\($ts)\t\($block | test("was stopped by"))"
+    ' 2>/dev/null && return 0
+  done < <(tac "$f" 2>/dev/null | grep -F -- "<task-id>$x</task-id>" | grep -v '"type":"api-request-blob"')
+  return 1
+}
+
+# Echo "true" when agent_busy holds for a conversation, else "false".
+# Args: cliId lastId  --  <procId...>
+#   cliId / lastId          derived session values (may be empty)
+#   procId...               every C id (cliId, lastId, prior ids) for the proc
+#                           gate; already validated ^[A-Za-z0-9-]+$ and deduped
+# Uses the globals PROC_START (proc sweep) and PROJECTS_ROOT. A subagent dir is
+# located by id (<PROJECTS_ROOT>/*/<id>/subagents), never rebuilt from the cwd:
+# the CLI names a project dir by replacing EVERY non-alphanumeric cwd character
+# with "-", not just "/", so a cwd-derived slug misses any dir with "." or "_".
+agent_busy_for() {
+  local cliId="$1" lastId="$2"; shift 2
+  shift  # drop the "--" separator
+  local id proc_start="" e meta jf jm x sdir d
+  local -a cand_ids=()
+  local -A seen=()
+
+  # Proc gate: need a live process resuming one of C's ids. Record the earliest
+  # matching start (the conversation's long-lived process) for the ghost guard.
+  for id in "$@"; do
+    e="${PROC_START[$id]:-}"
+    [ -n "$e" ] || continue
+    if [ -z "$proc_start" ] || [ "$e" -lt "$proc_start" ]; then proc_start="$e"; fi
+  done
+  [ -n "$proc_start" ] || { printf 'false'; return; }
+
+  # Candidate subagent dirs: cliId and lastId only (deduped).
+  for id in "$cliId" "$lastId"; do
+    [[ -n "$id" && "$id" =~ ^[A-Za-z0-9-]+$ ]] || continue
+    [ -n "${seen[$id]:-}" ] && continue
+    seen[$id]=1
+    cand_ids+=("$id")
+  done
+  [ "${#cand_ids[@]}" -gt 0 ] || { printf 'false'; return; }
+
+  for id in "${cand_ids[@]}"; do
+    # Resolve this id's subagents dir by id, under whatever project dir holds it.
+    sdir=""
+    for d in "$PROJECTS_ROOT"/*/"$id"/subagents; do
+      if [ -d "$d" ]; then sdir="$d"; break; fi
+    done
+    [ -n "$sdir" ] || continue
+    # Unfinished metas only (no "finished":true). grep -L lists non-matching
+    # files, so jq never runs on the finished majority.
+    while IFS= read -r meta; do
+      [ -n "$meta" ] || continue
+      [ -f "$meta" ] || continue
+      jf="${meta%.meta.json}.jsonl"
+      [ -f "$jf" ] || continue
+      jm=$(stat -c %Y "$jf" 2>/dev/null) || continue
+      # Ghost guard: a jsonl untouched since the process started is a leftover.
+      [ "$jm" -le "$proc_start" ] && continue
+      # Kill guard: if the latest notice says "was stopped by" and the jsonl has
+      # not been touched since (within a 3 s grace), the agent was stopped, not
+      # resumed -> not running.
+      x=$(basename "$meta"); x=${x#agent-}; x=${x%.meta.json}
+      if kill_guarded "$cliId" "$lastId" "$x" "$jm"; then continue; fi
+      printf 'true'; return
+    done < <(grep -LE '"finished"[[:space:]]*:[[:space:]]*true' "$sdir"/agent-*.meta.json 2>/dev/null)
+  done
+  printf 'false'
+}
+
+# Return 0 (stopped, skip) when a candidate's latest task-notification across the
+# parent transcript(s) is a "was stopped by" that the jsonl has not advanced past
+# (jsonl mtime <= notice epoch + 3 s). Return 1 otherwise (running / resumed / no
+# notice). Args: cliId lastId task-id jsonl-mtime. Each parent transcript is found
+# by id (<PROJECTS_ROOT>/*/<id>.jsonl), never rebuilt from the cwd.
+kill_guarded() {
+  local cliId="$1" lastId="$2" x="$3" jm="$4"
+  local best_ts="" best_stopped="" ptid res nts nstopped nepoch pt f
+  local -A seen=()
+  for ptid in "$cliId" "$lastId"; do
+    [[ -n "$ptid" && "$ptid" =~ ^[A-Za-z0-9-]+$ ]] || continue
+    [ -n "${seen[$ptid]:-}" ] && continue
+    seen[$ptid]=1
+    pt=""
+    for f in "$PROJECTS_ROOT"/*/"$ptid".jsonl; do
+      if [ -f "$f" ]; then pt="$f"; break; fi
+    done
+    [ -n "$pt" ] || continue
+    res=$(latest_notice "$pt" "$x") || continue
+    nts=${res%%$'\t'*}; nstopped=${res#*$'\t'}
+    nepoch=$(date -d "$nts" +%s 2>/dev/null) || continue
+    [[ "$nepoch" =~ ^[0-9]+$ ]] || continue
+    if [ -z "$best_ts" ] || [ "$nepoch" -gt "$best_ts" ]; then
+      best_ts="$nepoch"; best_stopped="$nstopped"
+    fi
+  done
+  [ -n "$best_ts" ] || return 1
+  if [ "$best_stopped" = "true" ] && [ "$jm" -le "$(( best_ts + 3 ))" ]; then
+    return 0
+  fi
+  return 1
+}
+
+# Echo "true" when a running turn has a foreground Agent tool_use with no
+# matching tool_result yet, else "false". Only called while turn_busy. Scans the
+# tail of the parent transcript(s); background Agent tool_uses get an immediate
+# tool_result, so only a pending foreground agent leaves an unmatched id.
+# Args: cliId lastId. Each parent transcript is found by id
+# (<PROJECTS_ROOT>/*/<id>.jsonl), never rebuilt from the cwd.
+fg_agent_busy_for() {
+  local cliId="$1" lastId="$2" ptid n pt f
+  local -A seen=()
+  for ptid in "$cliId" "$lastId"; do
+    [[ -n "$ptid" && "$ptid" =~ ^[A-Za-z0-9-]+$ ]] || continue
+    [ -n "${seen[$ptid]:-}" ] && continue
+    seen[$ptid]=1
+    pt=""
+    for f in "$PROJECTS_ROOT"/*/"$ptid".jsonl; do
+      if [ -f "$f" ]; then pt="$f"; break; fi
+    done
+    [ -n "$pt" ] || continue
+    n=$(tail -n 400 "$pt" 2>/dev/null | jq -sRr '
+      [ splits("\n") | fromjson? | objects ] as $all
+      | ([ $all[] | select(.type == "assistant")
+           | .message.content[]? | select(.type == "tool_use" and .name == "Agent") | .id ]) as $uses
+      | ([ $all[] | select(.type == "user")
+           | .message.content[]? | select(.type == "tool_result") | .tool_use_id ]) as $res
+      | ($uses - $res) | length
+    ' 2>/dev/null)
+    if [[ "$n" =~ ^[0-9]+$ ]] && [ "$n" -gt 0 ]; then printf 'true'; return; fi
+  done
+  printf 'false'
+}
+
+# Echo "true" when a long-running command still holds an output file open under
+# one of a conversation's tasks dirs (cmd_busy), else "false". Uses the global
+# HELD (output of held_task_paths). Args: <id...> (validated, deduped). A held
+# path is matched by id: any path under TASKS_ROOT that contains "/<id>/tasks/",
+# independent of the (cwd-derived) slug directory level in between.
+cmd_busy_for() {
+  local id p
+  [ -n "$HELD" ] || { printf 'false'; return; }
+  for id in "$@"; do
+    while IFS= read -r p; do
+      [ -n "$p" ] || continue
+      case "$p" in
+        "$TASKS_ROOT/"*"/$id/tasks/"*)
+          if [ -f "$p" ] && [ ! -L "$p" ]; then printf 'true'; return; fi
+          ;;
+      esac
+    done <<< "$HELD"
+  done
+  printf 'false'
+}
+
+now_ms=$(date +%s%3N)
+cutoff=$(( now_ms - 86400000 ))
+
+# Run-wide inputs for the busy checks, computed once for every session.
+proc_sweep
+HELD="$(held_task_paths)"
+
+# Glob exactly the two id levels (account/org). nullglob makes the array empty
+# when nothing matches instead of leaving a literal pattern.
+shopt -s nullglob
+files=("$ROOT"/*/*/local_*.json)
+
+# Cheap pre-filter reference: a session file is only written at or after its
+# lastActivityAt, so a file not modified in the last ~25 h cannot have
+# lastActivityAt within 24 h. The loop skips those with the builtin -ot test (no
+# per-file subprocess), sparing a jq startup each; the 1 h margin stays clear of
+# clock-resolution edges and jq still enforces the exact 24 h cutoff on
+# lastActivityAt. REF empty disables the pre-filter (every file is then parsed).
+REF="$(mktemp 2>/dev/null)" || REF=""
+if [ -n "$REF" ]; then
+  touch -d '-25 hours' "$REF" 2>/dev/null || { rm -f "$REF"; REF=""; }
+fi
+
+# Collect one compact JSON object per qualifying file. A file that does not
+# parse, is archived, or is older than the cutoff yields no line and is skipped.
+lines=""
+for f in "${files[@]}"; do
+  [ -r "$f" ] || continue
+  # Skip files too old to possibly qualify (see REF above), without a jq startup.
+  [ -n "$REF" ] && [ "$f" -ot "$REF" ] && continue
+  # One jq per session file: emit, TAB-separated, the transcript id, both CLI
+  # ids, the prior CLI ids (comma-joined), the turn_busy flag, then the base
+  # object last. Paths/ids never contain tabs, and tojson escapes any tab inside
+  # the title, so the base object (last field) is tab-safe.
+  row=$(jq -r --argjson cut "$cutoff" '
+    select((.isArchived // false) == false)
+    | select((.lastActivityAt // 0) >= $cut)
+    | (.lastAssistantCliSessionId // .cliSessionId // "")
+      + "\t" + (.cliSessionId // "")
+      + "\t" + (.lastAssistantCliSessionId // "")
+      + "\t" + ((.priorCliSessionIds // []) | map(tostring) | join(","))
+      + "\t" + (if (.postTurnSummaryFor != .lastAssistantUuid)
+                   and (.interruptedAwaitingPerson == null)
+                then "true" else "false" end)
+      + "\t" + ( { id: (.sessionId // ""), title: (.title // ""),
+                   la: (.lastActivityAt // 0) } | tojson )
+  ' "$f" 2>/dev/null) || continue
+  [ -n "$row" ] || continue
+
+  # Split on each successive tab with parameter expansion (not read, whose tab
+  # IFS would collapse empty leading fields): keeps blanks for absent values.
+  tid="${row%%$'\t'*}";          rest="${row#*$'\t'}"
+  clisid="${rest%%$'\t'*}";      rest="${rest#*$'\t'}"
+  lastclisid="${rest%%$'\t'*}";  rest="${rest#*$'\t'}"
+  prior="${rest%%$'\t'*}";       rest="${rest#*$'\t'}"
+  turn_busy="${rest%%$'\t'*}";   base="${rest#*$'\t'}"
+  [ -n "$base" ] || continue
+  [[ "$turn_busy" == true || "$turn_busy" == false ]] || turn_busy="false"
+
+  ctx_u="null"; ctx_s="null"
+  if [[ -n "$tid" && "$tid" =~ ^[A-Za-z0-9-]+$ ]]; then
+    pair=$(ctx_for "$tid")
+    ctx_u="${pair%% *}"
+    ctx_s="${pair#* }"
+  fi
+  # Never let a surprise value break the array: only an integer or null is kept.
+  [[ "$ctx_u" == null || "$ctx_u" =~ ^[0-9]+$ ]] || ctx_u="null"
+  [[ "$ctx_s" == null || "$ctx_s" =~ ^[0-9]+$ ]] || ctx_s="null"
+
+  # Build C's id set: both CLI ids plus the prior ids, validated glob-safe and
+  # deduped. Subagent/transcript/tasks paths are resolved by these ids, never
+  # rebuilt from the cwd.
+  ids=()
+  declare -A idseen=()
+  add_id() { local v="$1"; [[ -n "$v" && "$v" =~ ^[A-Za-z0-9-]+$ ]] || return; [ -n "${idseen[$v]:-}" ] && return; idseen[$v]=1; ids+=("$v"); }
+  add_id "$clisid"
+  add_id "$lastclisid"
+  if [ -n "$prior" ]; then
+    IFS=',' read -r -a prior_arr <<< "$prior"
+    for pv in "${prior_arr[@]}"; do add_id "$pv"; done
+  fi
+  unset -f add_id
+  unset idseen
+
+  agent_busy="false"
+  fg_agent_busy="false"
+  cmd_busy="false"
+  if [ "${#ids[@]}" -gt 0 ]; then
+    agent_busy=$(agent_busy_for "$clisid" "$lastclisid" -- "${ids[@]}")
+    cmd_busy=$(cmd_busy_for "${ids[@]}")
+    if [ "$turn_busy" = "true" ]; then
+      fg_agent_busy=$(fg_agent_busy_for "$clisid" "$lastclisid")
+    fi
+  fi
+  [[ "$agent_busy" == true || "$agent_busy" == false ]] || agent_busy="false"
+  [[ "$fg_agent_busy" == true || "$fg_agent_busy" == false ]] || fg_agent_busy="false"
+  [[ "$cmd_busy" == true || "$cmd_busy" == false ]] || cmd_busy="false"
+
+  busy="false"
+  if [ "$turn_busy" = "true" ] || [ "$agent_busy" = "true" ] \
+     || [ "$fg_agent_busy" = "true" ] || [ "$cmd_busy" = "true" ]; then
+    busy="true"
+  fi
+
+  # base is compact JSON ending in "}"; splice the derived fields in before it.
+  lines+="${base%\}},\"ctx_used\":${ctx_u},\"ctx_size\":${ctx_s},\"busy\":${busy},\"turn_busy\":${turn_busy},\"agent_busy\":${agent_busy},\"fg_agent_busy\":${fg_agent_busy},\"cmd_busy\":${cmd_busy}}"$'\n'
+done
+
+[ -n "$REF" ] && rm -f "$REF"
+
+# Sort newest first by lastActivityAt. Empty input yields []. If the final jq
+# somehow fails, fall back to an empty array so output is always valid JSON.
+printf '%s' "$lines" | jq -cs 'sort_by(.la) | reverse' 2>/dev/null || emit '[]'

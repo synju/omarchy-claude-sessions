@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "id": "local.claude-sessions",
+  "name": "Claude sessions",
+  "version": "0.1.0",
+  "author": "local",
+  "description": "Overlay of recent Claude Code conversations with busy/idle status and usage bars",
+  "kinds": [
+    "overlay"
+  ],
+  "keepLoaded": true,
+  "entryPoints": {
+    "overlay": "ClaudeSessions.qml"
+  }
+}
