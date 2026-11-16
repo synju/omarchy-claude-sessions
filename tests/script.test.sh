@@ -213,6 +213,8 @@ ag_recent=$(( now_s * 1000 - 1000 ))
 
 PROC_FIX="$TMP/proc-fixture.txt"
 : > "$PROC_FIX"
+HOST_FIX="$TMP/host-fixture.txt"
+: > "$HOST_FIX"
 
 # Write a session JSON. Args: name cwd id
 ag_session() {  # name cwd id
@@ -220,6 +222,18 @@ ag_session() {  # name cwd id
 { "sessionId": "local_$1", "title": "$1", "isArchived": false,
   "lastActivityAt": $ag_recent, "cwd": "$2",
   "cliSessionId": "$3", "lastAssistantCliSessionId": "$3",
+  "postTurnSummaryFor": "u", "lastAssistantUuid": "u", "interruptedAwaitingPerson": null }
+EOF
+}
+
+# Write a session JSON with an explicit sessionId (the host id). The spare-process
+# cases match on the host id, which must be shaped ^local_[A-Za-z0-9-]+$, so it
+# cannot be derived from a name with underscores. Args: sessionId title cwd cliId
+ag_session_host() {  # sessionId title cwd cliId
+  cat > "$AGDIR/$1.json" <<EOF
+{ "sessionId": "$1", "title": "$2", "isArchived": false,
+  "lastActivityAt": $ag_recent, "cwd": "$3",
+  "cliSessionId": "$4", "lastAssistantCliSessionId": "$4",
   "postTurnSummaryFor": "u", "lastAssistantUuid": "u", "interruptedAwaitingPerson": null }
 EOF
 }
@@ -244,6 +258,8 @@ ag_notice() {  # cwd id taskid summary status notice_epoch
 
 # proc fixture line. Args: resume_id start_epoch
 ag_proc() { printf '%s %s\n' "$1" "$2" >> "$PROC_FIX"; }
+# host fixture line. Args: host_id start_epoch
+ag_host() { printf '%s %s\n' "$1" "$2" >> "$HOST_FIX"; }
 
 # A) unfinished + live process + jsonl newer than start -> true
 ag_session a_run   /ag/run   idrun
@@ -282,9 +298,30 @@ ag_session a_old   /ag/old   idold
 ag_subagent        /ag/old   idold   hx '{"requestShape":"background"}' "$(( now_s - 600 ))"
 ag_proc idold "$PS"
 
-agout="$(CLAUDE_PROC_FIXTURE="$PROC_FIX" "$SCRIPT" "$AGROOT")" || fail "agent_busy run exited non-zero"
+# ---- spare processes: matched by host session id, not by --resume -------------
+# A conversation handed to a pre-started spare process has NO --resume line in the
+# proc map; the only match is its host session id (== its sessionId / row id) in
+# the host map. Each of I/J/K omits ag_proc and provides ag_host instead, so the
+# proc gate must succeed via HOST_START alone.
+# I) spare process, unfinished subagent, jsonl newer than the host-mapped start
+#    -> true. (No ag_proc line: proves the host map carries the gate.)
+ag_session_host local_spare-host-1 spare1 /ag/spare1 idspare1
+ag_subagent     /ag/spare1 idspare1 ix '{"requestShape":"background"}' "$now_s"
+ag_host local_spare-host-1 "$PS"
+# J) spare process but the subagent is finished -> false.
+ag_session_host local_spare-host-2 spare2 /ag/spare2 idspare2
+ag_subagent     /ag/spare2 idspare2 jx '{"requestShape":"background","finished":true}' "$now_s"
+ag_host local_spare-host-2 "$PS"
+# K) spare process, ghost: jsonl older than the host-mapped start -> false.
+#    (Proves the ghost guard uses the host-mapped process start time.)
+ag_session_host local_spare-host-3 spare3 /ag/spare3 idspare3
+ag_subagent     /ag/spare3 idspare3 kx '{"requestShape":"background"}' "$(( now_s - 7200 ))"
+ag_host local_spare-host-3 "$PS"
+
+agout="$(CLAUDE_PROC_FIXTURE="$PROC_FIX" CLAUDE_HOST_FIXTURE="$HOST_FIX" "$SCRIPT" "$AGROOT")" || fail "agent_busy run exited non-zero"
 echo "$agout" | jq -e . >/dev/null 2>&1 || fail "agent_busy output not valid JSON: $agout"
 ag() { echo "$agout" | jq -r --arg id "local_$1" '.[] | select(.id==$id) | .agent_busy'; }
+agid() { echo "$agout" | jq -r --arg id "$1" '.[] | select(.id==$id) | .agent_busy'; }
 
 [ "$(ag a_run)"    = "true"  ] || fail "A unfinished+live+newer should be busy: $(ag a_run)"
 [ "$(ag a_fin)"    = "false" ] || fail "B finished meta should be idle: $(ag a_fin)"
@@ -294,6 +331,9 @@ ag() { echo "$agout" | jq -r --arg id "local_$1" '.[] | select(.id==$id) | .agen
 [ "$(ag a_resume)" = "true"  ] || fail "F stopped then resumed should be busy: $(ag a_resume)"
 [ "$(ag a_wait)"   = "true"  ] || fail "G waiting-on-own-work should be busy: $(ag a_wait)"
 [ "$(ag a_old)"    = "true"  ] || fail "H 10-min-stale (no window) should be busy: $(ag a_old)"
+[ "$(agid local_spare-host-1)" = "true"  ] || fail "I spare process (host-matched, unfinished) should be busy: $(agid local_spare-host-1)"
+[ "$(agid local_spare-host-2)" = "false" ] || fail "J spare process with finished agents should be idle: $(agid local_spare-host-2)"
+[ "$(agid local_spare-host-3)" = "false" ] || fail "K spare process ghost (jsonl older than host start) should be idle: $(agid local_spare-host-3)"
 
 # ---- fg_agent_busy: pending foreground Agent tool_use while the turn runs ----
 # turn_busy is forced true (postTurnSummaryFor != lastAssistantUuid); the parent

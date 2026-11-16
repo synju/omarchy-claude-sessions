@@ -46,6 +46,9 @@
 #   CLAUDE_TASKS_ROOT              long-command tasks root (default /tmp/claude-$(id -u))
 #   CLAUDE_PROC_FIXTURE            test only: a file of "resume_id start_epoch"
 #                                  lines used in place of the live /proc sweep
+#   CLAUDE_HOST_FIXTURE            test only: a file of "host_id start_epoch"
+#                                  lines (CLAUDE_CODE_HOST_SESSION_ID values) used
+#                                  in place of the live /proc environ sweep
 set -u
 
 ROOT="${1:-${CLAUDE_SESSIONS_ROOT:-$HOME/.config/Claude/claude-code-sessions}}"
@@ -124,26 +127,47 @@ ctx_for() {  # arg: transcript id
   compute_ctx "$tf"
 }
 
-# One /proc walk for the whole run (agent_busy): a map of every live Claude CLI
-# process's --resume id to its start time (epoch seconds). A CLI process is one
-# whose argv[0] path contains "/claude-code/" and ends "/claude"; its start time
-# is field 22 of /proc/<pid>/stat (ticks since boot) converted via btime and
-# CLK_TCK. A resume id seen on several processes keeps the earliest start. The
-# test fixture CLAUDE_PROC_FIXTURE replaces the sweep with "resume_id start_epoch"
-# lines. Fills the global associative array PROC_START.
+# One /proc walk for the whole run (agent_busy): two maps from a live Claude CLI
+# process to its start time (epoch seconds). A CLI process is one whose argv[0]
+# path contains "/claude-code/" and ends "/claude"; its start time is field 22 of
+# /proc/<pid>/stat (ticks since boot) converted via btime and CLK_TCK.
+#   PROC_START   its --resume id (argv), when present, to start.
+#   HOST_START   its CLAUDE_CODE_HOST_SESSION_ID (/proc/<pid>/environ), when
+#                present and shaped ^local_[A-Za-z0-9-]+$, to start. The app hands
+#                conversations to pre-started spare processes launched with
+#                --await-claim and NO --resume, so those processes appear only in
+#                HOST_START. The host id equals the conversation's sessionId (the
+#                emitted row id), so the proc gate can match them.
+# A key seen on several processes keeps the earliest start (consistent across both
+# maps). The disclaimer wrapper carries the same host id but is not a CLI process
+# (argv[0] fails the filter), so only the CLI process is recorded. The test
+# fixtures CLAUDE_PROC_FIXTURE ("resume_id start_epoch") and CLAUDE_HOST_FIXTURE
+# ("host_id start_epoch") replace the sweep. Fills PROC_START and HOST_START.
 declare -A PROC_START
+declare -A HOST_START
 proc_sweep() {
   PROC_START=()
-  if [ -n "${CLAUDE_PROC_FIXTURE:-}" ]; then
-    [ -f "$CLAUDE_PROC_FIXTURE" ] || return 0
-    local rid e
-    while read -r rid e; do
-      [[ -n "$rid" && "$rid" =~ ^[A-Za-z0-9-]+$ ]] || continue
-      [[ "$e" =~ ^[0-9]+$ ]] || continue
-      if [ -z "${PROC_START[$rid]:-}" ] || [ "$e" -lt "${PROC_START[$rid]}" ]; then
-        PROC_START[$rid]=$e
-      fi
-    done < "$CLAUDE_PROC_FIXTURE"
+  HOST_START=()
+  if [ -n "${CLAUDE_PROC_FIXTURE:-}" ] || [ -n "${CLAUDE_HOST_FIXTURE:-}" ]; then
+    local rid e hid he
+    if [ -n "${CLAUDE_PROC_FIXTURE:-}" ] && [ -f "$CLAUDE_PROC_FIXTURE" ]; then
+      while read -r rid e; do
+        [[ -n "$rid" && "$rid" =~ ^[A-Za-z0-9-]+$ ]] || continue
+        [[ "$e" =~ ^[0-9]+$ ]] || continue
+        if [ -z "${PROC_START[$rid]:-}" ] || [ "$e" -lt "${PROC_START[$rid]}" ]; then
+          PROC_START[$rid]=$e
+        fi
+      done < "$CLAUDE_PROC_FIXTURE"
+    fi
+    if [ -n "${CLAUDE_HOST_FIXTURE:-}" ] && [ -f "$CLAUDE_HOST_FIXTURE" ]; then
+      while read -r hid he; do
+        [[ -n "$hid" && "$hid" =~ ^local_[A-Za-z0-9-]+$ ]] || continue
+        [[ "$he" =~ ^[0-9]+$ ]] || continue
+        if [ -z "${HOST_START[$hid]:-}" ] || [ "$he" -lt "${HOST_START[$hid]}" ]; then
+          HOST_START[$hid]=$he
+        fi
+      done < "$CLAUDE_HOST_FIXTURE"
+    fi
     return 0
   fi
 
@@ -151,7 +175,7 @@ proc_sweep() {
   # process subshell) or the walk dominates the run. read/mapfile from a file do
   # not fork; the stderr redirect comes first so a process that vanished mid-walk
   # cannot print an open error.
-  local btime tck p argv0 a rid statline starttime e want
+  local btime tck p argv0 a rid statline starttime e want kv hid
   local -a args sf
   btime=""
   while IFS= read -r a; do case "$a" in btime\ *) btime=${a#btime }; break ;; esac; done < /proc/stat
@@ -171,15 +195,33 @@ proc_sweep() {
         *) [ "$want" = 1 ] && { rid=$a; break; } ;;
       esac
     done
-    [[ -n "$rid" && "$rid" =~ ^[A-Za-z0-9-]+$ ]] || continue
+    # Start time for EVERY CLI process (spare processes carry no --resume id but
+    # still serve a conversation, so they must be timed for the host map).
     IFS= read -r statline 2>/dev/null < "$p/stat" || continue
     statline=${statline#*) }          # drop "pid (comm) "; comm may hold spaces
     read -ra sf <<< "$statline"
     starttime=${sf[19]}               # field 22 overall (starttime)
     [[ "$starttime" =~ ^[0-9]+$ ]] || continue
     e=$(( btime + starttime / tck ))
-    if [ -z "${PROC_START[$rid]:-}" ] || [ "$e" -lt "${PROC_START[$rid]}" ]; then
-      PROC_START[$rid]=$e
+    # --resume id map (unchanged): only when the argv actually carried one.
+    if [[ -n "$rid" && "$rid" =~ ^[A-Za-z0-9-]+$ ]]; then
+      if [ -z "${PROC_START[$rid]:-}" ] || [ "$e" -lt "${PROC_START[$rid]}" ]; then
+        PROC_START[$rid]=$e
+      fi
+    fi
+    # Host-session-id map: environ is NUL-separated; take only the one var, skip
+    # an unreadable environ (the brace-group stderr redirect swallows the open
+    # error). Validate the shape before recording.
+    hid=""
+    { while IFS= read -rd '' kv; do
+        case "$kv" in
+          CLAUDE_CODE_HOST_SESSION_ID=*) hid=${kv#CLAUDE_CODE_HOST_SESSION_ID=}; break ;;
+        esac
+      done < "$p/environ"; } 2>/dev/null
+    if [[ -n "$hid" && "$hid" =~ ^local_[A-Za-z0-9-]+$ ]]; then
+      if [ -z "${HOST_START[$hid]:-}" ] || [ "$e" -lt "${HOST_START[$hid]}" ]; then
+        HOST_START[$hid]=$e
+      fi
     fi
   done
 }
@@ -225,28 +267,38 @@ latest_notice() {  # transcript-file task-id
 }
 
 # Echo "true" when agent_busy holds for a conversation, else "false".
-# Args: cliId lastId  --  <procId...>
+# Args: cliId lastId hostId  --  <procId...>
 #   cliId / lastId          derived session values (may be empty)
+#   hostId                  the conversation's app id (sessionId / row id), used
+#                           against HOST_START (may be empty)
 #   procId...               every C id (cliId, lastId, prior ids) for the proc
 #                           gate; already validated ^[A-Za-z0-9-]+$ and deduped
-# Uses the globals PROC_START (proc sweep) and PROJECTS_ROOT. A subagent dir is
-# located by id (<PROJECTS_ROOT>/*/<id>/subagents), never rebuilt from the cwd:
-# the CLI names a project dir by replacing EVERY non-alphanumeric cwd character
-# with "-", not just "/", so a cwd-derived slug misses any dir with "." or "_".
+# Uses the globals PROC_START, HOST_START (proc sweep) and PROJECTS_ROOT. A
+# subagent dir is located by id (<PROJECTS_ROOT>/*/<id>/subagents), never rebuilt
+# from the cwd: the CLI names a project dir by replacing EVERY non-alphanumeric
+# cwd character with "-", not just "/", so a cwd-derived slug misses any dir with
+# "." or "_".
 agent_busy_for() {
-  local cliId="$1" lastId="$2"; shift 2
+  local cliId="$1" lastId="$2" hostId="$3"; shift 3
   shift  # drop the "--" separator
   local id proc_start="" e meta jf jm x sdir d
   local -a cand_ids=()
   local -A seen=()
 
-  # Proc gate: need a live process resuming one of C's ids. Record the earliest
-  # matching start (the conversation's long-lived process) for the ghost guard.
-  for id in "$@"; do
-    e="${PROC_START[$id]:-}"
-    [ -n "$e" ] || continue
-    if [ -z "$proc_start" ] || [ "$e" -lt "$proc_start" ]; then proc_start="$e"; fi
-  done
+  # Proc gate: need a live process serving C. Match FIRST by the conversation's
+  # app id (host session id) via HOST_START - this catches spare processes that
+  # carry no --resume id - then fall back to a process resuming one of C's ids.
+  # proc_start is the serving process start (used by the ghost guard below).
+  if [[ -n "$hostId" && "$hostId" =~ ^local_[A-Za-z0-9-]+$ ]]; then
+    proc_start="${HOST_START[$hostId]:-}"
+  fi
+  if [ -z "$proc_start" ]; then
+    for id in "$@"; do
+      e="${PROC_START[$id]:-}"
+      [ -n "$e" ] || continue
+      if [ -z "$proc_start" ] || [ "$e" -lt "$proc_start" ]; then proc_start="$e"; fi
+    done
+  fi
   [ -n "$proc_start" ] || { printf 'false'; return; }
 
   # Candidate subagent dirs: cliId and lastId only (deduped).
@@ -402,9 +454,10 @@ for f in "${files[@]}"; do
   # Skip files too old to possibly qualify (see REF above), without a jq startup.
   [ -n "$REF" ] && [ "$f" -ot "$REF" ] && continue
   # One jq per session file: emit, TAB-separated, the transcript id, both CLI
-  # ids, the prior CLI ids (comma-joined), the turn_busy flag, then the base
-  # object last. Paths/ids never contain tabs, and tojson escapes any tab inside
-  # the title, so the base object (last field) is tab-safe.
+  # ids, the prior CLI ids (comma-joined), the turn_busy flag, the host id
+  # (sessionId, for the proc gate's host match), then the base object last.
+  # Paths/ids never contain tabs, and tojson escapes any tab inside the title, so
+  # the base object (last field) is tab-safe.
   row=$(jq -r --argjson cut "$cutoff" '
     select((.isArchived // false) == false)
     | select((.lastActivityAt // 0) >= $cut)
@@ -415,6 +468,7 @@ for f in "${files[@]}"; do
       + "\t" + (if (.postTurnSummaryFor != .lastAssistantUuid)
                    and (.interruptedAwaitingPerson == null)
                 then "true" else "false" end)
+      + "\t" + (.sessionId // "")
       + "\t" + ( { id: (.sessionId // ""), title: (.title // ""),
                    la: (.lastActivityAt // 0) } | tojson )
   ' "$f" 2>/dev/null) || continue
@@ -426,7 +480,8 @@ for f in "${files[@]}"; do
   clisid="${rest%%$'\t'*}";      rest="${rest#*$'\t'}"
   lastclisid="${rest%%$'\t'*}";  rest="${rest#*$'\t'}"
   prior="${rest%%$'\t'*}";       rest="${rest#*$'\t'}"
-  turn_busy="${rest%%$'\t'*}";   base="${rest#*$'\t'}"
+  turn_busy="${rest%%$'\t'*}";   rest="${rest#*$'\t'}"
+  host_id="${rest%%$'\t'*}";     base="${rest#*$'\t'}"
   [ -n "$base" ] || continue
   [[ "$turn_busy" == true || "$turn_busy" == false ]] || turn_busy="false"
 
@@ -459,7 +514,7 @@ for f in "${files[@]}"; do
   fg_agent_busy="false"
   cmd_busy="false"
   if [ "${#ids[@]}" -gt 0 ]; then
-    agent_busy=$(agent_busy_for "$clisid" "$lastclisid" -- "${ids[@]}")
+    agent_busy=$(agent_busy_for "$clisid" "$lastclisid" "$host_id" -- "${ids[@]}")
     cmd_busy=$(cmd_busy_for "${ids[@]}")
     if [ "$turn_busy" = "true" ]; then
       fg_agent_busy=$(fg_agent_busy_for "$clisid" "$lastclisid")

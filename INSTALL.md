@@ -49,12 +49,16 @@ install it.
     session JSON (`postTurnSummaryFor` differs from `lastAssistantUuid`, a null
     counting as different) with `interruptedAwaitingPerson` null.
   - `agent_busy`: a background subagent is still running, with no time window.
-    There is a live Claude CLI process whose `--resume` id (from one
-    `/proc/<pid>/cmdline` sweep) is one of the conversation's ids, and an
-    unfinished `agent-*.meta.json` under
-    `~/.claude/projects/<slug>/<id>/subagents/` whose `agent-*.jsonl` was touched
-    after that process started (ghost guard) and whose latest task-notification
-    is not a `was stopped by` it never resumed from (kill guard).
+    There is a live Claude CLI process serving the conversation, matched first by
+    its `CLAUDE_CODE_HOST_SESSION_ID` (from `/proc/<pid>/environ`, equal to the
+    conversation's `sessionId`) and otherwise by its `--resume` id (from
+    `/proc/<pid>/cmdline`) being one of the conversation's ids. The host-id match
+    is needed because the app hands conversations to pre-started spare processes
+    launched with `--await-claim` and no `--resume`. Plus an unfinished
+    `agent-*.meta.json` under `~/.claude/projects/<slug>/<id>/subagents/` whose
+    `agent-*.jsonl` was touched after that process started (ghost guard) and whose
+    latest task-notification is not a `was stopped by` it never resumed from (kill
+    guard).
   - `fg_agent_busy`: a foreground `Agent` tool_use in the running turn has no
     matching `tool_result` yet (only checked while `turn_busy`).
   - `cmd_busy`: a long-running command still holds an output file open under
@@ -64,7 +68,8 @@ install it.
   ids are its `cliSessionId`, `lastAssistantCliSessionId` and
   `priorCliSessionIds`. Transcript bodies are never read wholesale. The /proc
   sweep is overridable with `CLAUDE_PROC_FIXTURE` (a file of `resume_id
-  start_epoch` lines, test only) and the tasks root with `CLAUDE_TASKS_ROOT`.
+  start_epoch` lines) and `CLAUDE_HOST_FIXTURE` (a file of `host_id start_epoch`
+  lines), both test only, and the tasks root with `CLAUDE_TASKS_ROOT`.
 - Usage: `~/.cache/claude-usage/api.json`, watched for changes.
 
 ## Instructions for Claude
