@@ -1,9 +1,16 @@
 #!/usr/bin/env bash
 # claude-sessions-list: print ONE line, a JSON array of
-#   {id, title, la, ctx_used, ctx_size,
+#   {id, title, la, lfa, ctx_used, ctx_size,
 #    busy, turn_busy, agent_busy, fg_agent_busy, cmd_busy}
+# where lfa is lastFocusedAt (epoch ms, null when the session carries none); it
+# is passed straight through for the overlay's most-recently-focused ordering.
 # for the Claude desktop app's Code conversations that are NOT archived and
 # whose lastActivityAt is within the last 24 hours, newest first.
+#
+# With --all as the first argument, instead print EVERY non-archived conversation
+# (any age), newest first, but cheaply: ctx is null and busy reflects only the
+# per-turn flag (the agent/cmd/ctx work is skipped). The overlay uses this list
+# for title search, where old rows do not need the expensive checks; see MODE.
 #
 # Reads one JSON file per conversation from:
 #   <root>/<account>/<org>/local_<uuid>.json
@@ -26,8 +33,15 @@
 #                  There is a live Claude CLI process resuming one of C's ids,
 #                  and an unfinished agent-*.meta.json under its subagents dir
 #                  that survives the ghost guard (jsonl newer than the process
-#                  start) and the kill guard (its latest task-notification is not
-#                  a "was stopped by" that it never resumed from).
+#                  start), the kill guard (its latest task-notification is not a
+#                  "was stopped by" that it never resumed from), and the orphan
+#                  foreground guard: a meta with "requestShape":"foreground" and a
+#                  "parentAgentId" whose parent meta (agent-<parentAgentId>.meta.json
+#                  in the same dir) has "finished":true does not count. A foreground
+#                  agent cannot outlive its parent, and when it is stopped with the
+#                  parent its stop notice never reaches the main transcript, so the
+#                  kill guard misses it. A still-running parent, a background meta,
+#                  or a missing/unreadable parent meta behaves as before.
 #   fg_agent_busy  a foreground Agent tool_use in the running turn has no
 #                  matching tool_result yet (only checked while turn_busy).
 #   cmd_busy       a long-running command still holds an output file open under
@@ -50,6 +64,18 @@
 #                                  lines (CLAUDE_CODE_HOST_SESSION_ID values) used
 #                                  in place of the live /proc environ sweep
 set -u
+
+# Mode: "recent" (default) prints the last 24 h with live busy/ctx data, exactly
+# as before. "--all" prints EVERY non-archived conversation (any age), newest
+# first, skipping the expensive busy/ctx work (ctx null, busy from the cheap
+# per-turn flag only): the overlay uses it for title search, where old rows do
+# not need those. The flag is stripped so arg 1 still resolves to the sessions
+# root as before.
+MODE="recent"
+if [ "${1:-}" = "--all" ]; then
+  MODE="all"
+  shift
+fi
 
 ROOT="${1:-${CLAUDE_SESSIONS_ROOT:-$HOME/.config/Claude/claude-code-sessions}}"
 PROJECTS_ROOT="${CLAUDE_PROJECTS_ROOT:-$HOME/.claude/projects}"
@@ -281,7 +307,7 @@ latest_notice() {  # transcript-file task-id
 agent_busy_for() {
   local cliId="$1" lastId="$2" hostId="$3"; shift 3
   shift  # drop the "--" separator
-  local id proc_start="" e meta jf jm x sdir d
+  local id proc_start="" e meta jf jm x sdir d pid pmeta
   local -a cand_ids=()
   local -A seen=()
 
@@ -332,6 +358,21 @@ agent_busy_for() {
       # resumed -> not running.
       x=$(basename "$meta"); x=${x#agent-}; x=${x%.meta.json}
       if kill_guarded "$cliId" "$lastId" "$x" "$jm"; then continue; fi
+      # Orphan-foreground guard: a foreground subagent cannot outlive its parent.
+      # When this meta is foreground with a parentAgentId whose parent meta in the
+      # same dir is finished, the child was stopped with its parent but its stop
+      # notice never reached the main transcript, so the kill guard missed it ->
+      # not running. The meta is read only here, after the cheaper guards passed.
+      # A still-running parent, a background meta, or a missing/unreadable parent
+      # meta falls through unchanged. The parent id is validated before path use.
+      pid=$(jq -r 'if .requestShape == "foreground" then (.parentAgentId // "") else "" end' "$meta" 2>/dev/null)
+      if [[ -n "$pid" && "$pid" =~ ^[A-Za-z0-9-]+$ ]]; then
+        pmeta="$sdir/agent-$pid.meta.json"
+        if [ -f "$pmeta" ] \
+           && grep -qE '"finished"[[:space:]]*:[[:space:]]*true' "$pmeta" 2>/dev/null; then
+          continue
+        fi
+      fi
       printf 'true'; return
     done < <(grep -LE '"finished"[[:space:]]*:[[:space:]]*true' "$sdir"/agent-*.meta.json 2>/dev/null)
   done
@@ -424,11 +465,21 @@ cmd_busy_for() {
 }
 
 now_ms=$(date +%s%3N)
-cutoff=$(( now_ms - 86400000 ))
+# recent mode: only conversations active within the last 24 h. all mode: no age
+# limit (0 passes every lastActivityAt), so a title search spans all history.
+if [ "$MODE" = "all" ]; then
+  cutoff=0
+else
+  cutoff=$(( now_ms - 86400000 ))
+fi
 
-# Run-wide inputs for the busy checks, computed once for every session.
-proc_sweep
-HELD="$(held_task_paths)"
+# Run-wide inputs for the busy checks, computed once for every session. Skipped
+# in all mode, which never runs the busy checks.
+HELD=""
+if [ "$MODE" = "recent" ]; then
+  proc_sweep
+  HELD="$(held_task_paths)"
+fi
 
 # Glob exactly the two id levels (account/org). nullglob makes the array empty
 # when nothing matches instead of leaving a literal pattern.
@@ -441,9 +492,14 @@ files=("$ROOT"/*/*/local_*.json)
 # per-file subprocess), sparing a jq startup each; the 1 h margin stays clear of
 # clock-resolution edges and jq still enforces the exact 24 h cutoff on
 # lastActivityAt. REF empty disables the pre-filter (every file is then parsed).
-REF="$(mktemp 2>/dev/null)" || REF=""
-if [ -n "$REF" ]; then
-  touch -d '-25 hours' "$REF" 2>/dev/null || { rm -f "$REF"; REF=""; }
+# all mode leaves REF empty so the pre-filter is disabled and every file is
+# parsed (a title match can be any age).
+REF=""
+if [ "$MODE" = "recent" ]; then
+  REF="$(mktemp 2>/dev/null)" || REF=""
+  if [ -n "$REF" ]; then
+    touch -d '-25 hours' "$REF" 2>/dev/null || { rm -f "$REF"; REF=""; }
+  fi
 fi
 
 # Collect one compact JSON object per qualifying file. A file that does not
@@ -470,7 +526,8 @@ for f in "${files[@]}"; do
                 then "true" else "false" end)
       + "\t" + (.sessionId // "")
       + "\t" + ( { id: (.sessionId // ""), title: (.title // ""),
-                   la: (.lastActivityAt // 0) } | tojson )
+                   la: (.lastActivityAt // 0),
+                   lfa: (.lastFocusedAt // null) } | tojson )
   ' "$f" 2>/dev/null) || continue
   [ -n "$row" ] || continue
 
@@ -486,7 +543,7 @@ for f in "${files[@]}"; do
   [[ "$turn_busy" == true || "$turn_busy" == false ]] || turn_busy="false"
 
   ctx_u="null"; ctx_s="null"
-  if [[ -n "$tid" && "$tid" =~ ^[A-Za-z0-9-]+$ ]]; then
+  if [ "$MODE" = "recent" ] && [[ -n "$tid" && "$tid" =~ ^[A-Za-z0-9-]+$ ]]; then
     pair=$(ctx_for "$tid")
     ctx_u="${pair%% *}"
     ctx_s="${pair#* }"
@@ -495,29 +552,33 @@ for f in "${files[@]}"; do
   [[ "$ctx_u" == null || "$ctx_u" =~ ^[0-9]+$ ]] || ctx_u="null"
   [[ "$ctx_s" == null || "$ctx_s" =~ ^[0-9]+$ ]] || ctx_s="null"
 
-  # Build C's id set: both CLI ids plus the prior ids, validated glob-safe and
-  # deduped. Subagent/transcript/tasks paths are resolved by these ids, never
-  # rebuilt from the cwd.
-  ids=()
-  declare -A idseen=()
-  add_id() { local v="$1"; [[ -n "$v" && "$v" =~ ^[A-Za-z0-9-]+$ ]] || return; [ -n "${idseen[$v]:-}" ] && return; idseen[$v]=1; ids+=("$v"); }
-  add_id "$clisid"
-  add_id "$lastclisid"
-  if [ -n "$prior" ]; then
-    IFS=',' read -r -a prior_arr <<< "$prior"
-    for pv in "${prior_arr[@]}"; do add_id "$pv"; done
-  fi
-  unset -f add_id
-  unset idseen
-
   agent_busy="false"
   fg_agent_busy="false"
   cmd_busy="false"
-  if [ "${#ids[@]}" -gt 0 ]; then
-    agent_busy=$(agent_busy_for "$clisid" "$lastclisid" "$host_id" -- "${ids[@]}")
-    cmd_busy=$(cmd_busy_for "${ids[@]}")
-    if [ "$turn_busy" = "true" ]; then
-      fg_agent_busy=$(fg_agent_busy_for "$clisid" "$lastclisid")
+  # Busy checks run in recent mode only; all mode leaves them false (old rows do
+  # not need them) and skips building the id set they require.
+  if [ "$MODE" = "recent" ]; then
+    # Build C's id set: both CLI ids plus the prior ids, validated glob-safe and
+    # deduped. Subagent/transcript/tasks paths are resolved by these ids, never
+    # rebuilt from the cwd.
+    ids=()
+    declare -A idseen=()
+    add_id() { local v="$1"; [[ -n "$v" && "$v" =~ ^[A-Za-z0-9-]+$ ]] || return; [ -n "${idseen[$v]:-}" ] && return; idseen[$v]=1; ids+=("$v"); }
+    add_id "$clisid"
+    add_id "$lastclisid"
+    if [ -n "$prior" ]; then
+      IFS=',' read -r -a prior_arr <<< "$prior"
+      for pv in "${prior_arr[@]}"; do add_id "$pv"; done
+    fi
+    unset -f add_id
+    unset idseen
+
+    if [ "${#ids[@]}" -gt 0 ]; then
+      agent_busy=$(agent_busy_for "$clisid" "$lastclisid" "$host_id" -- "${ids[@]}")
+      cmd_busy=$(cmd_busy_for "${ids[@]}")
+      if [ "$turn_busy" = "true" ]; then
+        fg_agent_busy=$(fg_agent_busy_for "$clisid" "$lastclisid")
+      fi
     fi
   fi
   [[ "$agent_busy" == true || "$agent_busy" == false ]] || agent_busy="false"

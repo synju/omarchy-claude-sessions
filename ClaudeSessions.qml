@@ -16,15 +16,62 @@ Item {
   property int selectedIndex: 0
   property double nowMs: Date.now()
 
+  // Interaction mode. "mru" is the Windows-style alt-tab switcher (Super + .):
+  // most-recently-focused order, selection starts on the previous conversation,
+  // each further Super + . steps the selection, releasing Super switches. In it,
+  // pendingInitial holds "next"/"prev" until the first list arrives (the initial
+  // index needs rows.length), pendingSteps accumulates taps that arrive before
+  // then, and pendingRelease records a Super release seen before the list loaded
+  // (a quick tap). "search" is the sticky type-to-filter overlay (Super + Alt+.).
+  property string mode: "mru"
+  property string pendingInitial: ""
+  property int pendingSteps: 0
+  property bool pendingRelease: false
+
+  // De-dupes a single physical Super + . between the two paths that can serve
+  // it: the Hyprland bind (delivered over IPC as "next"/"prev") and the overlay's
+  // own key handler (should the key reach the layer). One press must move once.
+  property double lastStepMs: 0
+  property string lastStepSrc: ""
+
   // Raw script output text, kept so a refresh with identical output does not
   // rebuild the list; the busy state changes only when the script's output does.
   property string lastListJson: ""
   property var allRows: []
   property var rows: []
 
+  // False from open() and close() until the first fresh list has been filtered
+  // into root.rows (applyFilter sets it true). The list and the empty-state text
+  // both gate on it, so the previous open's rows never flash before the fresh
+  // order has been computed and frozen.
+  property bool listReady: false
+
+  // The row order, pinned while the modal is open so busy conversations do not
+  // leapfrog each other every tick. An array of ids: empty means "not yet
+  // frozen" (the next list computes and stores it). Cleared on open and close,
+  // and recomputed once when switching into search mode. See orderedBase and
+  // Model.applyOrder.
+  property var order: []
+
+  // The full non-archived set (every age), fetched once per open from the
+  // script's --all mode the first time a search is typed. Until it arrives a
+  // search falls back to allRows (the recent 24h set). Rows here carry no live
+  // busy/ctx (busy from the per-turn flag only, ctx null): those checks only
+  // matter for recent rows, so old rows skip them to keep typing responsive.
+  property var allTitlesRows: []
+  property string lastAllJson: ""
+  property bool allTitlesFetched: false
+
   // Parsed ~/.cache/claude-usage/api.json, or null when missing/unparseable.
   property var apiData: null
   readonly property var bars: Model.buildBars(root.apiData, root.nowMs)
+
+  // Daily "Today" bars. dailyStored is the parsed state file we own
+  // (~/.cache/claude-sessions/daily-usage.json, or null when missing/corrupt);
+  // dailyBaselines maps each weekly kind to its baseline percent for today. Both
+  // are refreshed by syncDaily() from the current usage and the stored state.
+  property var dailyStored: null
+  property var dailyBaselines: ({})
 
   // Activation is deferred until the overlay layer has unmapped; see activate().
   property var pendingActivation: null
@@ -62,7 +109,27 @@ Item {
 
   readonly property string scriptPath: Quickshell.env("HOME") + "/.config/omarchy/plugins/claude-sessions/claude-sessions-list"
 
+  // The shell delivers every summon/toggle payload here, whether the overlay is
+  // closed or already open. payloadJson is {"cmd": "next"|"prev"|"search"|
+  // "release"} (empty / unparseable is treated as "next"). While already open
+  // the payload is an in-session command (advance / retreat / switch / cancel),
+  // so it must NOT reset the overlay; a fresh open initialises the chosen mode.
   function open(payloadJson) {
+    var cmd = ""
+    try {
+      var p = JSON.parse(String(payloadJson || ""))
+      if (p && typeof p === "object" && p.cmd !== undefined) cmd = String(p.cmd)
+    } catch (e) {}
+
+    if (root.opened) {
+      root.handleCommand(cmd)
+      return
+    }
+
+    // A "release" that lands after the switcher has already closed (e.g. the
+    // Super-release watcher firing once more) must not reopen it.
+    if (cmd === "release") return
+
     // Drop any activation that never ran, so a stale one cannot fire on this
     // open's later close.
     root.pendingActivation = null
@@ -70,15 +137,98 @@ Item {
     root.filterText = ""
     root.nowMs = Date.now()
     root.lastListJson = ""
-    root.selectedIndex = 0
+    root.lastAllJson = ""
+    root.allTitlesRows = []
+    root.allTitlesFetched = false
+    root.pendingSteps = 0
+    root.pendingRelease = false
+    root.lastStepMs = 0
+    root.lastStepSrc = ""
+    root.order = []
+    root.listReady = false
+
+    if (cmd === "search") {
+      root.mode = "search"
+      root.pendingInitial = ""
+      root.selectedIndex = 0
+    } else {
+      // "next" (default) or "prev": the alt-tab switcher. The initial selection
+      // waits for the first list, since it depends on how many rows there are.
+      root.mode = "mru"
+      root.pendingInitial = (cmd === "prev") ? "prev" : "next"
+      root.selectedIndex = 0
+    }
+
     root.opened = true
+    // Load the daily state first so the first usage parse sees the stored
+    // baselines instead of taking itself for a first run.
+    dailyFile.reload()
     usageFile.reload()
     root.refresh()
-    Qt.callLater(function() { keyCatcher.forceActiveFocus() })
+    // Keyboard focus is grabbed when the overlay actually maps (see the
+    // Connections on panel.shown below), not here: the overlay stays unmapped
+    // until the first list is ready, so there is no layer to focus yet.
+  }
+
+  // A payload that arrived while the overlay is already open.
+  function handleCommand(cmd) {
+    if (root.mode === "mru") {
+      if (cmd === "prev") {
+        root.stepMru(-1, "ipc")
+      } else if (cmd === "release") {
+        // A quick tap can release Super before the first list has loaded; defer
+        // the switch until the selection is known (see applyFilter).
+        if (root.pendingInitial !== "" || root.rows.length === 0) root.pendingRelease = true
+        else root.activate(root.selectedIndex)
+      } else if (cmd === "search") {
+        root.enterSearchMode()
+      } else {
+        // "next" or an empty / unknown command.
+        root.stepMru(1, "ipc")
+      }
+    } else {
+      // Search is sticky: next/prev nudge the selection, release is ignored.
+      if (cmd === "prev") root.move("up")
+      else if (cmd === "next") root.move("down")
+    }
+  }
+
+  // Advance (dir +1) or retreat (dir -1) the alt-tab selection, wrapping at the
+  // ends. src is "ipc" (the Hyprland bind) or "key" (the overlay's key handler);
+  // a second source firing for the same press within a short window is dropped.
+  function stepMru(dir, src) {
+    if (root.pendingInitial !== "") { root.pendingSteps += dir; return }
+    if (root.rows.length === 0) return
+    var t = Date.now()
+    if (src !== root.lastStepSrc && (t - root.lastStepMs) < 90) { root.lastStepMs = t; return }
+    root.lastStepMs = t
+    root.lastStepSrc = src
+    root.selectedIndex = Model.wrapIndex(root.selectedIndex + dir, root.rows.length)
+    list.positionViewAtIndex(root.selectedIndex, ListView.Contain)
+  }
+
+  // Turn an open alt-tab switcher into the sticky search overlay.
+  function enterSearchMode() {
+    root.mode = "search"
+    root.pendingInitial = ""
+    root.pendingSteps = 0
+    root.pendingRelease = false
+    root.filterText = ""
+    // Recompute the order once for the new (search) mode, then freeze again.
+    root.order = []
+    root.rows = Model.filterRows(root.orderedBase(), root.filterText)
+    root.selectedIndex = 0
   }
 
   function close() {
     root.opened = false
+    // Drop the frozen order so the next open computes it fresh.
+    root.order = []
+    // Clear stale rows so a reopen never renders the previous open's list, and
+    // hold the list hidden until the next open's first fresh list lands.
+    root.rows = []
+    root.allRows = []
+    root.listReady = false
   }
 
   function refresh() {
@@ -114,18 +264,84 @@ Item {
     root.selectedIndex = idx >= 0 ? idx : Math.max(0, Math.min(fallbackIndex, root.rows.length - 1))
   }
 
+  // The base list a filter runs against, ordered for the current mode and then
+  // pinned to the frozen order so the list does not reshuffle every tick. The
+  // alt-tab (mru) mode's natural order is most-recently-focused; search keeps
+  // the recent / all-ages set's own newest-first order (see Model.baseRows). On
+  // the first list after opening (root.order empty) the natural order is adopted
+  // and frozen; later refreshes arrange the fresh rows by root.order, drop ids
+  // that vanished, and append genuinely new conversations at the end.
+  function orderedBase() {
+    var base = Model.baseRows(root.allRows, root.allTitlesRows, root.filterText)
+    var natural = root.mode === "mru" ? Model.sortByFocus(base) : base
+    var res = Model.applyOrder(natural, root.order)
+    root.order = res.order
+    return res.rows
+  }
+
   // Re-filter after a refresh, keeping the same conversation selected if it is
-  // still present.
+  // still present. In alt-tab mode the first list to arrive also fixes the
+  // initial selection (previous conversation, plus any taps that beat the list),
+  // and runs a release that a quick tap recorded before the list had loaded.
   function applyFilter() {
     var prevId = root.selectedId()
-    root.rows = Model.filterRows(root.allRows, root.filterText)
-    root.selectByIdOr(prevId, root.selectedIndex)
+    root.rows = Model.filterRows(root.orderedBase(), root.filterText)
+    if (root.mode === "mru" && root.pendingInitial !== "") {
+      if (root.rows.length > 0) {
+        root.selectedIndex = Model.wrapIndex(
+          Model.initialMruIndex(root.pendingInitial, root.rows.length) + root.pendingSteps,
+          root.rows.length)
+        root.pendingInitial = ""
+        root.pendingSteps = 0
+        list.positionViewAtIndex(root.selectedIndex, ListView.Contain)
+        if (root.pendingRelease) {
+          // A quick tap: activate the chosen row straight from this first list.
+          // activate() has already closed everything, so skip the listReady flip
+          // below - the overlay must not map (and flash) for a tap.
+          root.pendingRelease = false
+          root.activate(root.selectedIndex)
+          return
+        }
+      } else {
+        root.selectedIndex = 0
+      }
+    } else {
+      root.selectByIdOr(prevId, root.selectedIndex)
+    }
+    // The fresh list has been ordered, frozen and filtered into root.rows; the
+    // list and empty-state text may now show.
+    root.listReady = true
   }
 
   function setFilter(text) {
     root.filterText = text
-    root.rows = Model.filterRows(root.allRows, root.filterText)
+    if (text) root.ensureAllTitles()
+    root.rows = Model.filterRows(root.orderedBase(), root.filterText)
     root.selectedIndex = 0
+  }
+
+  // Fetch the full non-archived list (all ages) once per open, lazily, the first
+  // time a search is typed. The --all run is cheap (no busy/ctx work), and it is
+  // launched in the background so typing never blocks on it; until it returns,
+  // baseRows filters the recent set so the first keystrokes still match.
+  function ensureAllTitles() {
+    if (root.allTitlesFetched || allProc.running) return
+    root.allTitlesFetched = true
+    allProc.running = true
+  }
+
+  function applyAllList(txt) {
+    var s = String(txt || "")
+    if (s === root.lastAllJson) return
+    root.lastAllJson = s
+    var parsed = []
+    try {
+      var p = JSON.parse(s)
+      if (Array.isArray(p)) parsed = p
+    } catch (e) {}
+    root.allTitlesRows = Model.decorate(parsed)
+    // Now that the full list is in, re-filter if a search is still active.
+    if (root.filterText) root.applyFilter()
   }
 
   function parseUsage(txt) {
@@ -134,6 +350,31 @@ Item {
       root.apiData = (d && typeof d === "object" && !Array.isArray(d)) ? d : null
     } catch (e) {
       root.apiData = null
+    }
+    root.syncDaily()
+  }
+
+  function parseDaily(txt) {
+    try {
+      var d = JSON.parse(String(txt || ""))
+      root.dailyStored = (d && typeof d === "object" && !Array.isArray(d)) ? d : null
+    } catch (e) {
+      root.dailyStored = null
+    }
+    root.syncDaily()
+  }
+
+  // Recompute today's baselines from the current usage and the stored state,
+  // then persist the state file only when a baseline, day, week or weekly
+  // percent actually moved. Safe to call on open, on a usage change and on each
+  // tick; a steady tick with unchanged usage writes nothing.
+  function syncDaily() {
+    if (!root.apiData || !root.apiData.raw || !Array.isArray(root.apiData.raw.limits)) return
+    var res = Model.updateDaily(root.dailyStored, root.apiData.raw.limits, root.nowMs)
+    root.dailyBaselines = res.baselines
+    if (res.changed) {
+      root.dailyStored = res.state
+      dailyFile.setText(JSON.stringify(res.state))
     }
   }
 
@@ -147,13 +388,23 @@ Item {
   }
 
   function activate(index) {
+    // An activation is already committed (e.g. both the Super-release poll and
+    // the QML release fired); do not queue a second.
+    if (root.pendingActivation) return
     var row = root.rows[index]
     if (!row || !Model.validId(row.id)) return
-    // The overlay holds exclusive keyboard focus; defer the launch until the
-    // layer has unmapped (closelayer) so nothing races the focus hand-off.
+    // When the overlay is actually shown it holds exclusive keyboard focus, so
+    // defer the launch until the layer has unmapped (closelayer) and nothing
+    // races the focus hand-off. But a quick tap can activate before the first
+    // list ever mapped the overlay (listReady still false): there is then no
+    // focus to hand off and no closelayer will come, so run the switch at once
+    // instead of waiting out the 500 ms fallback. listReady is read before
+    // close() clears it.
+    var wasShown = root.listReady
     root.pendingActivation = row.id
     root.close()
-    activationFallback.restart()
+    if (wasShown) activationFallback.restart()
+    else root.runPendingActivation()
   }
 
   function runPendingActivation() {
@@ -175,6 +426,9 @@ Item {
     running: root.opened
     onTriggered: {
       root.nowMs = Date.now()
+      // Catches a local-day rollover while the modal stays open; writes nothing
+      // unless something actually changed.
+      root.syncDaily()
       root.refresh()
     }
   }
@@ -189,6 +443,17 @@ Item {
     }
   }
 
+  // Cheap all-ages list for title search, fetched once per open via ensureAllTitles.
+  Process {
+    id: allProc
+    running: false
+    command: [root.scriptPath, "--all"]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: root.applyAllList(text)
+    }
+  }
+
   FileView {
     id: usageFile
     path: Quickshell.env("HOME") + "/.cache/claude-usage/api.json"
@@ -198,6 +463,21 @@ Item {
     onLoaded: root.parseUsage(text())
     onLoadFailed: root.apiData = null
     onFileChanged: reload()
+  }
+
+  // The daily-baseline state we own. Not watched (we are the only writer): it is
+  // reloaded on open and rewritten by syncDaily when a baseline moves. A missing
+  // or corrupt file parses to null, which updateDaily treats as a first run, so
+  // it can never break the modal.
+  FileView {
+    id: dailyFile
+    path: Quickshell.env("HOME") + "/.cache/claude-sessions/daily-usage.json"
+    blockLoading: true
+    watchChanges: false
+    atomicWrites: true
+    printErrors: false
+    onLoaded: root.parseDaily(text())
+    onLoadFailed: { root.dailyStored = null; root.syncDaily() }
   }
 
   // Run the stashed activation once the overlay layer has actually unmapped.
@@ -251,9 +531,25 @@ Item {
     }
   }
 
+  // Grab keyboard focus the moment the overlay maps. Mapping is now gated on
+  // the first list (panel.shown), so this cannot run in open() - there is no
+  // layer to focus until listReady flips. A separate Connections (not an
+  // onShownChanged on the instance) so it adds to, rather than replaces, the
+  // base OverlayWindow's own onShownChanged (which sets targetScreen).
+  Connections {
+    target: panel
+    function onShownChanged() {
+      if (panel.shown) Qt.callLater(function() { keyCatcher.forceActiveFocus() })
+    }
+  }
+
   OverlayWindow {
     id: panel
-    shown: root.opened
+    // Keep root.opened as the logical "switcher is active" state (timers,
+    // commands, pendingSteps/pendingRelease all run off it), but only map the
+    // overlay once the first fresh list has landed (listReady), so the card
+    // never appears empty and then fills - it appears complete.
+    shown: root.opened && root.listReady
     WlrLayershell.namespace: "claude-sessions"
 
     Rectangle {
@@ -287,9 +583,31 @@ Item {
         Keys.priority: Keys.BeforeItem
         Keys.onPressed: function(event) {
           if (event.key === Qt.Key_Escape) {
-            if (root.filterText) root.setFilter("")
+            // Cancel: in search clear the text first, otherwise close with no
+            // switch. In alt-tab mode Escape always cancels.
+            if (root.mode === "search" && root.filterText) root.setFilter("")
             else root.close()
-          } else if (Util.editsFilter(event, root.filterText)) {
+            event.accepted = true
+            return
+          }
+
+          if (root.mode === "mru") {
+            // The Hyprland bind normally consumes "." / Shift+"." before they
+            // reach the overlay (keybinds run before the key is forwarded to the
+            // focused surface), so these are a fallback; stepMru de-dupes them
+            // against the IPC path. Up/Down also step; Enter switches now.
+            if (event.key === Qt.Key_Period) root.stepMru(1, "key")
+            else if (event.key === Qt.Key_Greater) root.stepMru(-1, "key")
+            else if (event.key === Qt.Key_Down) root.stepMru(1, "key")
+            else if (event.key === Qt.Key_Up) root.stepMru(-1, "key")
+            else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) root.activate(root.selectedIndex)
+            else { return }  // ignore everything else (including stray typing)
+            event.accepted = true
+            return
+          }
+
+          // Search mode.
+          if (Util.editsFilter(event, root.filterText)) {
             root.setFilter(Util.editedFilter(event, root.filterText))
           } else if (event.key === Qt.Key_Up) {
             root.move("up")
@@ -303,6 +621,20 @@ Item {
             return
           }
           event.accepted = true
+        }
+
+        // Fallback for the alt-tab switch-on-release: if Qt delivers the Super
+        // release to the layer, switch to the selected conversation. The primary
+        // path is the Hyprland is_key_down poll (bindings.lua), which sends a
+        // "release" payload; activate() is idempotent (guarded by
+        // pendingActivation), so whichever fires first wins and the other is a
+        // no-op. Only in alt-tab mode; search stays open on release.
+        Keys.onReleased: function(event) {
+          if (root.mode === "mru"
+              && (event.key === Qt.Key_Super_L || event.key === Qt.Key_Super_R || event.key === Qt.Key_Meta)) {
+            root.handleCommand("release")
+            event.accepted = true
+          }
         }
       }
 
@@ -343,8 +675,8 @@ Item {
 
           PlainText {
             anchors.centerIn: parent
-            visible: root.rows.length === 0
-            text: "No Claude conversations in the last 24 hours"
+            visible: root.listReady && root.rows.length === 0
+            text: root.filterText ? "No conversations match your search" : "No Claude conversations in the last 24 hours"
             color: root.foreground
             opacity: 0.58
             font.pixelSize: Style.font.body
@@ -356,7 +688,7 @@ Item {
           ListView {
             id: list
             anchors.fill: parent
-            visible: root.rows.length > 0
+            visible: root.listReady && root.rows.length > 0
             clip: true
             spacing: Style.space(2)
             model: root.opened ? root.rows : []
@@ -496,6 +828,10 @@ Item {
               width: footer.width
               spacing: Style.space(4)
               readonly property color fillColor: barItem.modelData.urgent ? root.urgent : root.accent
+              // Today's usage against one day's safe share, from this kind's
+              // baseline for today (or empty until the state has loaded).
+              readonly property var today: Model.todayBar(root.dailyBaselines[barItem.modelData.kind], barItem.modelData.pct)
+              readonly property color todayFill: barItem.today.urgent ? root.urgent : root.accent
 
               Item {
                 width: parent.width
@@ -527,6 +863,44 @@ Item {
                 width: parent.width
                 fraction: Math.max(0, Math.min(100, barItem.modelData.pct)) / 100
                 fillColor: barItem.fillColor
+              }
+
+              // Today label row (smaller): the fixed safe-share note on the
+              // left, the percent of today's share used on the right. The right
+              // value can exceed 100% and turns red with the bar when over.
+              Item {
+                width: parent.width
+                implicitHeight: Math.max(todayLabel.implicitHeight, todayValue.implicitHeight)
+
+                PlainText {
+                  id: todayLabel
+                  text: barItem.today.label
+                  color: root.foreground
+                  opacity: 0.72
+                  font.pixelSize: Style.font.caption
+                  anchors.left: parent.left
+                  anchors.right: todayValue.left
+                  anchors.rightMargin: Style.spacing.sm
+                  anchors.verticalCenter: parent.verticalCenter
+                }
+
+                PlainText {
+                  id: todayValue
+                  text: barItem.today.valueText
+                  color: barItem.todayFill
+                  font.pixelSize: Style.font.caption
+                  font.bold: true
+                  anchors.right: parent.right
+                  anchors.verticalCenter: parent.verticalCenter
+                }
+              }
+
+              // Today bar: fill clamped to 0..1, the same orange accent while
+              // within the day's share and red once over it.
+              UsageBar {
+                width: parent.width
+                fraction: barItem.today.fill
+                fillColor: barItem.todayFill
               }
 
               PlainText {

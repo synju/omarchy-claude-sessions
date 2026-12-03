@@ -32,6 +32,10 @@ function decorate(list) {
     out.push({
       id: String(e.id || ""),
       title: String(e.title || ""),
+      // lastActivityAt / lastFocusedAt (epoch ms, or null). Carried through for
+      // the most-recently-focused (alt-tab) ordering; see sortByFocus.
+      la: (e.la === undefined || e.la === null ? null : Number(e.la)),
+      lfa: (e.lfa === undefined || e.lfa === null ? null : Number(e.lfa)),
       busy: (e.busy === true),
       turn_busy: (e.turn_busy === true),
       agent_busy: (e.agent_busy === true),
@@ -53,6 +57,95 @@ function filterRows(rows, text) {
   return rows.filter(function(row) {
     return String(row.title || "").toLowerCase().indexOf(needle) !== -1
   })
+}
+
+// Which decorated list a search should run against. An empty search shows the
+// recent (24h) set the default script returns, with its live busy/ctx data. A
+// typed search shows the full non-archived set (all ages) from the --all run,
+// falling back to the recent set until that list has loaded so the first
+// keystrokes still match immediately. Both lists are already newest-first.
+function baseRows(recentRows, allRows, text) {
+  if (!String(text || "")) return recentRows
+  return (Array.isArray(allRows) && allRows.length > 0) ? allRows : recentRows
+}
+
+// ------------------------------------------------------ most-recently-focused
+
+// Sort key for the alt-tab (MRU) order: lastFocusedAt when it is a positive
+// number, else lastActivityAt. 0 when neither is usable.
+function focusKey(r) {
+  if (!r) return 0
+  var f = Number(r.lfa)
+  if (isFinite(f) && f > 0) return f
+  var a = Number(r.la)
+  return (isFinite(a) && a > 0) ? a : 0
+}
+
+// A copy of rows ordered most-recently-focused first (lastFocusedAt desc,
+// lastActivityAt as the fallback). The input array is not mutated.
+function sortByFocus(rows) {
+  if (!Array.isArray(rows)) return []
+  return rows.slice().sort(function(a, b) { return focusKey(b) - focusKey(a) })
+}
+
+// ---------------------------------------------------------- frozen row order
+
+// Pin the row order while the modal is open so busy conversations, whose
+// timestamps change every second, do not leapfrog each other. rows is the fresh
+// list already in its natural order for the mode (sortByFocus for alt-tab, the
+// script's newest-first order for search); orderIds is the stored order of ids
+// (empty / not an array means "not yet frozen"). Returns { rows, order }:
+//   - not yet frozen: adopt the natural order verbatim and freeze it.
+//   - already frozen: arrange the fresh rows by the stored order, dropping ids
+//     that have vanished, then append genuinely new conversations at the end in
+//     their natural (incoming) order, adding them to the returned order.
+// Row objects themselves are the fresh ones, so busy / ctx / title stay live;
+// only their position is pinned. The inputs are not mutated.
+function applyOrder(rows, orderIds) {
+  if (!Array.isArray(rows)) rows = []
+  if (!Array.isArray(orderIds) || orderIds.length === 0) {
+    var order0 = []
+    for (var i = 0; i < rows.length; i++) order0.push(rows[i].id)
+    return { rows: rows.slice(), order: order0 }
+  }
+  var byId = {}
+  for (var j = 0; j < rows.length; j++) byId[rows[j].id] = rows[j]
+  var outRows = []
+  var outOrder = []
+  var seen = {}
+  // Existing conversations, kept in the frozen order; ids that vanished drop out.
+  for (var k = 0; k < orderIds.length; k++) {
+    var id = orderIds[k]
+    if (byId.hasOwnProperty(id) && !seen.hasOwnProperty(id)) {
+      outRows.push(byId[id])
+      outOrder.push(id)
+      seen[id] = true
+    }
+  }
+  // Genuinely new conversations, appended at the end in natural order.
+  for (var m = 0; m < rows.length; m++) {
+    var r = rows[m]
+    if (!seen.hasOwnProperty(r.id)) {
+      outRows.push(r)
+      outOrder.push(r.id)
+      seen[r.id] = true
+    }
+  }
+  return { rows: outRows, order: outOrder }
+}
+
+// Wrap an index into [0, len) so stepping past either end rolls around.
+function wrapIndex(i, len) {
+  if (!isFinite(len) || len <= 0) return 0
+  return ((i % len) + len) % len
+}
+
+// Where the selection lands when the switcher first opens: the previous
+// conversation (index 1) for "next", the last one for "prev"; index 0 when
+// there is only one conversation.
+function initialMruIndex(dir, len) {
+  if (!isFinite(len) || len <= 1) return 0
+  return dir === "prev" ? (len - 1) : 1
 }
 
 // Session ids are interpolated into a claude:// URL, so only accept the exact
@@ -162,4 +255,137 @@ function buildBars(apiData, nowMs) {
     else scoped.push(bar)
   }
   return all.concat(scoped)
+}
+
+// ----------------------------------------------------------- daily "Today" bar
+
+// One day's safe share of the week, in the same percent-of-week units as the
+// weekly bars: 100/7 % (about 14.29%). Spending more than this in a single day
+// is "over" the day's share.
+var DAILY_SHARE = 100 / 7
+
+// The share rounded to one decimal for display, e.g. "14.3%".
+function dailyShareText() {
+  return (Math.round(DAILY_SHARE * 10) / 10).toFixed(1) + "%"
+}
+
+// The fixed caption shown under every weekly bar, e.g. "Today (safe 14.3% of week)".
+function todayLabelText() {
+  return "Today (safe " + dailyShareText() + " of week)"
+}
+
+// Local YYYY-MM-DD for an epoch-ms instant, in the machine's local timezone
+// (getFullYear/getMonth/getDate are all local-time).
+function localDay(ms) {
+  var d = new Date(ms)
+  return d.getFullYear() + "-" + pad2(d.getMonth() + 1) + "-" + pad2(d.getDate())
+}
+
+// Today-bar fields for one weekly limit, from its stored baseline percent for
+// today and its current weekly percent. used_today is (current - baseline),
+// floored at 0 (a drop below baseline is a data correction -> 0; a missing
+// baseline means the state is not loaded yet -> 0, never a runaway bar).
+// fraction is used_today / one-day-share: the bar fill is clamped to 0..1 but
+// the reported value can exceed 100%. The fill is urgent (red) only once the
+// day's share is exceeded (fraction > 1); exactly 100% is still the accent.
+function todayBar(baseline, current) {
+  var c = Number(current)
+  if (!isFinite(c)) c = 0
+  var used
+  if (baseline === null || baseline === undefined || !isFinite(Number(baseline))) {
+    used = 0
+  } else {
+    used = c - Number(baseline)
+    if (used < 0) used = 0
+  }
+  var fraction = used / DAILY_SHARE
+  var n = Math.round(fraction * 100)
+  return {
+    used: used,
+    fraction: fraction,
+    fill: Math.max(0, Math.min(1, fraction)),
+    pct: n,
+    urgent: fraction > 1,
+    label: todayLabelText(),
+    valueText: n + "% of today"
+  }
+}
+
+// Pure baseline/update step for the daily bars. Given the previously stored
+// state (parsed daily-usage.json, or null / anything not a plain object), the
+// current weekly limits (each {kind, percent, resets_at}) and now (epoch ms),
+// returns { state: <object to persist>, baselines: <kind -> baseline>,
+// changed: <bool> }, keyed by limit kind (weekly_all / weekly_scoped). Rules,
+// per kind:
+//   - no stored entry (first run): baseline = current (today counts from now)
+//   - resets_at more than an hour later (new week): baseline = 0 for today
+//   - stored day != today (new local day): baseline = stored last_percent
+//     (the latest value seen before today, the best estimate at local midnight)
+//   - else: keep the stored baseline
+// last_percent and last_seen are always refreshed in the returned state, but a
+// bare last_seen tick never sets changed, so the caller rewrites the file only
+// when a baseline, day, resets_at or last_percent actually moved. A below-
+// baseline current (data correction) keeps the baseline; todayBar clamps used.
+//
+// The usage API jitters the sub-second part of the same weekly reset (e.g. one
+// poll reports ...T13:59:59.799481Z and the next ...T14:00:00.214531Z), so a
+// week is only "new" when the two reset instants are genuinely far apart.
+// Compare by value: a new week means the stored reset is missing, or both times
+// parse and differ by more than an hour. If either value is present but cannot
+// be parsed, stay on the same week so jitter never zeroes the baseline.
+var WEEK_RESET_SLOP_MS = 3600000
+function isNewWeek(oldResets, curResets) {
+  var oldStr = String(oldResets || "")
+  if (!oldStr) return true
+  var a = parseIso(oldStr)
+  var b = parseIso(curResets)
+  if (!a || !b) return false
+  return Math.abs(a - b) > WEEK_RESET_SLOP_MS
+}
+
+function updateDaily(stored, limits, nowMs) {
+  var prev = (stored && typeof stored === "object" && !Array.isArray(stored)) ? stored : {}
+  var today = localDay(nowMs)
+  var nowS = Math.floor(nowMs / 1000)
+  var list = Array.isArray(limits) ? limits : []
+  var next = {}
+  var baselines = {}
+  var changed = false
+
+  for (var i = 0; i < list.length; i++) {
+    var l = list[i]
+    if (!l || (l.kind !== "weekly_all" && l.kind !== "weekly_scoped")) continue
+    var pct = Number(l.percent)
+    if (!isFinite(pct)) continue
+    var resets = String(l.resets_at || "")
+    var old = (prev[l.kind] && typeof prev[l.kind] === "object") ? prev[l.kind] : null
+    var baseline
+    if (!old) {
+      baseline = pct
+    } else if (isNewWeek(old.resets_at, resets)) {
+      baseline = 0
+    } else if (String(old.day || "") !== today) {
+      baseline = Number(old.last_percent)
+      if (!isFinite(baseline)) baseline = pct
+    } else {
+      baseline = Number(old.baseline)
+      if (!isFinite(baseline)) baseline = pct
+    }
+    next[l.kind] = {
+      resets_at: resets,
+      baseline: baseline,
+      day: today,
+      last_percent: pct,
+      last_seen: nowS
+    }
+    baselines[l.kind] = baseline
+    if (!old
+        || Number(old.baseline) !== baseline
+        || String(old.day || "") !== today
+        || isNewWeek(old.resets_at, resets)
+        || Number(old.last_percent) !== pct) {
+      changed = true
+    }
+  }
+  return { state: next, baselines: baselines, changed: changed }
 }

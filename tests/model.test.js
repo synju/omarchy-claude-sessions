@@ -2,7 +2,7 @@ const fs = require("fs")
 const path = require("path")
 const assert = require("assert")
 const src = fs.readFileSync(path.join(__dirname, "..", "ClaudeSessionsModel.js"), "utf8").replace(".pragma library", "")
-const M = new Function(src + "; return { decorate, filterRows, validId, parseIso, formatCountdown, resetText, buildBars, ctxFraction, ctxUrgent }")()
+const M = new Function(src + "; return { decorate, filterRows, validId, parseIso, formatCountdown, resetText, buildBars, ctxFraction, ctxUrgent, localDay, todayLabelText, todayBar, updateDaily }")()
 
 // ---------------------------------------------------------------- decorate
 // busy and its four components come straight from the helper script row;
@@ -130,5 +130,159 @@ assert.strictEqual(M.ctxUrgent(null), false, "null fraction not urgent")
 assert.strictEqual(M.ctxUrgent(undefined), false, "undefined fraction not urgent")
 assert.strictEqual(M.ctxUrgent(M.ctxFraction(180000, 200000)), true, "composed: 90% is urgent")
 assert.strictEqual(M.ctxUrgent(M.ctxFraction(100000, 200000)), false, "composed: 50% not urgent")
+
+// --------------------------------------------- today bar: fraction / colour
+// Baselines and percents are in percent-of-week units; one day's safe share is
+// 100/7 (~14.29%). today_fraction = (current - baseline) / share.
+const SHARE = 100 / 7
+
+// 0% of today: current equals baseline -> nothing used since the baseline.
+let tb0 = M.todayBar(20, 20)
+assert.strictEqual(tb0.pct, 0, "no usage since baseline -> 0% of today")
+assert.strictEqual(tb0.fill, 0, "0% -> empty fill")
+assert.strictEqual(tb0.urgent, false, "0% not urgent (orange)")
+assert.strictEqual(tb0.valueText, "0% of today", "value text")
+assert.strictEqual(tb0.label, "Today (safe 14.3% of week)", "label carries the rounded share")
+assert.strictEqual(M.todayLabelText(), "Today (safe 14.3% of week)", "label helper")
+
+// 5% of today: used is 5% of one day's share.
+let tb5 = M.todayBar(10, 10 + SHARE * 0.05)
+assert.strictEqual(tb5.pct, 5, "5% of today")
+assert.strictEqual(tb5.urgent, false, "5% not urgent")
+assert.ok(Math.abs(tb5.fill - 0.05) < 1e-9, "fill tracks the 5% fraction")
+
+// exactly 100%: a full day's share used -> fill 1, still the normal accent.
+// (baseline 0 so used/share is exactly 1, free of float drift.)
+let tb100 = M.todayBar(0, SHARE)
+assert.strictEqual(tb100.pct, 100, "a full day's share -> 100% of today")
+assert.strictEqual(tb100.fill, 1, "fill clamped at 1")
+assert.strictEqual(tb100.urgent, false, "exactly 100% is NOT urgent")
+assert.strictEqual(tb100.valueText, "100% of today", "value text at 100%")
+
+// over 100%: two days' share -> fill clamps to 1 but reads 200%, urgent (red).
+let tbOver = M.todayBar(0, SHARE * 2)
+assert.strictEqual(tbOver.pct, 200, "two days' share -> 200% of today")
+assert.strictEqual(tbOver.fill, 1, "fill stays clamped at 1 when over")
+assert.strictEqual(tbOver.urgent, true, "over the day's share is urgent (red)")
+
+// current below baseline (data correction) -> used treated as 0.
+let tbNeg = M.todayBar(30, 25)
+assert.strictEqual(tbNeg.pct, 0, "current below baseline -> 0% of today")
+assert.strictEqual(tbNeg.fill, 0, "below baseline -> empty fill")
+assert.strictEqual(tbNeg.urgent, false, "below baseline never urgent")
+
+// missing baseline (state not loaded yet) -> nothing counted, never a runaway bar.
+let tbNone = M.todayBar(undefined, 68)
+assert.strictEqual(tbNone.pct, 0, "no baseline -> 0% of today")
+assert.strictEqual(tbNone.fill, 0, "no baseline -> empty bar")
+
+// --------------------------------------------- daily baseline / update rules
+// localDay is the machine-local Y-M-D.
+{
+  const ms = Date.now()
+  const d = new Date(ms)
+  const mm = (d.getMonth() + 1 < 10 ? "0" : "") + (d.getMonth() + 1)
+  const dd = (d.getDate() < 10 ? "0" : "") + d.getDate()
+  assert.strictEqual(M.localDay(ms), d.getFullYear() + "-" + mm + "-" + dd, "localDay uses local time")
+}
+
+const R1 = "2026-11-20T13:59:59.799481+00:00"
+const R2 = "2026-11-27T13:59:59.000000+00:00"   // a later week's reset
+const T0 = Date.parse("2026-11-18T10:00:00")     // a local instant
+const limitsA = [
+  { kind: "weekly_all", percent: 68, resets_at: R1 },
+  { kind: "weekly_scoped", percent: 56, resets_at: R1 }
+]
+
+// First run (no stored state): baseline = current, today counts from now.
+let d1 = M.updateDaily(null, limitsA, T0)
+assert.strictEqual(d1.changed, true, "first run writes")
+assert.strictEqual(d1.baselines.weekly_all, 68, "first-run baseline = current (all)")
+assert.strictEqual(d1.baselines.weekly_scoped, 56, "first-run baseline = current (scoped)")
+assert.strictEqual(d1.state.weekly_all.day, M.localDay(T0), "day recorded local")
+assert.strictEqual(d1.state.weekly_all.last_percent, 68, "last_percent recorded")
+assert.strictEqual(M.todayBar(d1.baselines.weekly_all, 68).pct, 0, "first run shows 0% of today")
+
+// Same day, same week, same percent: nothing meaningful moved -> no write.
+let d2 = M.updateDaily(d1.state, limitsA, T0 + 5000)
+assert.strictEqual(d2.changed, false, "same day/week/percent: no write")
+assert.strictEqual(d2.baselines.weekly_all, 68, "baseline unchanged same day")
+
+// Same day, percent moved up: baseline kept, file rewritten.
+const limitsB = [
+  { kind: "weekly_all", percent: 70, resets_at: R1 },
+  { kind: "weekly_scoped", percent: 56, resets_at: R1 }
+]
+let d3 = M.updateDaily(d1.state, limitsB, T0 + 6000)
+assert.strictEqual(d3.changed, true, "percent moved -> write")
+assert.strictEqual(d3.baselines.weekly_all, 68, "baseline still today's baseline")
+assert.strictEqual(d3.state.weekly_all.last_percent, 70, "last_percent follows current")
+
+// New local day: baseline becomes the last percent seen before today.
+const nextDay = T0 + 86400000
+let d4 = M.updateDaily(d3.state, limitsB, nextDay)
+assert.strictEqual(d4.changed, true, "new day -> write")
+assert.strictEqual(d4.baselines.weekly_all, 70, "new-day baseline = stored last_percent")
+assert.strictEqual(d4.state.weekly_all.day, M.localDay(nextDay), "day advanced")
+
+// New week (resets_at changed): baseline resets to 0 for today.
+const limitsC = [
+  { kind: "weekly_all", percent: 3, resets_at: R2 },
+  { kind: "weekly_scoped", percent: 2, resets_at: R2 }
+]
+let d5 = M.updateDaily(d4.state, limitsC, nextDay + 1000)
+assert.strictEqual(d5.changed, true, "new week -> write")
+assert.strictEqual(d5.baselines.weekly_all, 0, "new-week baseline = 0")
+assert.strictEqual(d5.state.weekly_all.resets_at, R2, "new reset stored")
+assert.strictEqual(M.todayBar(d5.baselines.weekly_all, 3).pct, Math.round((3 / (100 / 7)) * 100), "new week: all of this week's use is today's")
+
+// current < baseline on the same day (data correction): baseline kept; todayBar
+// is what clamps used to 0.
+const storedHigh = { weekly_all: { resets_at: R1, baseline: 40, day: M.localDay(T0), last_percent: 45, last_seen: 1 } }
+let d6 = M.updateDaily(storedHigh, [{ kind: "weekly_all", percent: 30, resets_at: R1 }], T0)
+assert.strictEqual(d6.baselines.weekly_all, 40, "data correction keeps baseline")
+assert.strictEqual(M.todayBar(d6.baselines.weekly_all, 30).pct, 0, "used clamped to 0 when below baseline")
+
+// Corrupt / non-object stored state is treated as a first run, never a throw.
+let d7 = M.updateDaily("garbage", limitsA, T0)
+assert.strictEqual(d7.baselines.weekly_all, 68, "corrupt state -> first run (baseline = current)")
+assert.strictEqual(d7.changed, true, "corrupt state writes fresh")
+assert.deepStrictEqual(M.updateDaily(null, [], T0), { state: {}, baselines: {}, changed: false }, "no limits: nothing to do")
+
+// -------------------------------- reset-time jitter vs. a real new week (bugfix)
+// The usage API reports the SAME weekly reset with a jittering sub-second value
+// each poll. Comparing the strings treated every jitter as a new week, zeroing
+// the baseline so the Today bar showed the whole week's usage as today. The
+// resets are now compared by value: a new week only when they differ by > 1h.
+const JITTER_A = "2026-11-20T13:59:59.799481+00:00"   // one poll
+const JITTER_B = "2026-11-20T14:00:00.214531+00:00"   // next poll, same reset
+
+// Same week, sub-second jitter: baseline is kept, not zeroed.
+const storedJitter = { weekly_all: { resets_at: JITTER_A, baseline: 40, day: M.localDay(T0), last_percent: 50, last_seen: 1 } }
+let dj = M.updateDaily(storedJitter, [{ kind: "weekly_all", percent: 55, resets_at: JITTER_B }], T0)
+assert.strictEqual(dj.baselines.weekly_all, 40, "sub-second reset jitter keeps the baseline (not a new week)")
+assert.strictEqual(M.todayBar(dj.baselines.weekly_all, 55).pct, Math.round(((55 - 40) / (100 / 7)) * 100), "jitter: today = current - kept baseline, not the whole week")
+
+// Pure jitter with nothing else moving must not force a file rewrite.
+const storedJitterSame = { weekly_all: { resets_at: JITTER_A, baseline: 40, day: M.localDay(T0), last_percent: 55, last_seen: 1 } }
+let djs = M.updateDaily(storedJitterSame, [{ kind: "weekly_all", percent: 55, resets_at: JITTER_B }], T0 + 5000)
+assert.strictEqual(djs.changed, false, "reset jitter alone does not rewrite the file")
+assert.strictEqual(djs.baselines.weekly_all, 40, "reset jitter alone keeps the baseline")
+
+// A genuine new week: the reset jumps about seven days -> baseline resets to 0.
+const WEEK_LATER = "2026-11-27T14:00:00.000000+00:00"
+const storedWeek = { weekly_all: { resets_at: JITTER_A, baseline: 40, day: M.localDay(T0), last_percent: 50, last_seen: 1 } }
+let dw = M.updateDaily(storedWeek, [{ kind: "weekly_all", percent: 4, resets_at: WEEK_LATER }], T0)
+assert.strictEqual(dw.baselines.weekly_all, 0, "a reset ~7 days later is a new week -> baseline 0")
+assert.strictEqual(dw.changed, true, "new week rewrites the file")
+assert.strictEqual(dw.state.weekly_all.resets_at, WEEK_LATER, "new week stores the latest resets_at")
+
+// Unparseable reset (stored or current) must not reset the baseline: fall back to
+// "same week" so a garbled timestamp never zeroes the baseline.
+const storedBad = { weekly_all: { resets_at: "not-a-date", baseline: 40, day: M.localDay(T0), last_percent: 50, last_seen: 1 } }
+let db = M.updateDaily(storedBad, [{ kind: "weekly_all", percent: 55, resets_at: JITTER_B }], T0)
+assert.strictEqual(db.baselines.weekly_all, 40, "unparseable stored reset keeps the baseline")
+let db2 = M.updateDaily(storedJitter, [{ kind: "weekly_all", percent: 55, resets_at: "garbage" }], T0)
+assert.strictEqual(db2.baselines.weekly_all, 40, "unparseable current reset keeps the baseline")
 
 console.log("model tests: ok")
