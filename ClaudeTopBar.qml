@@ -51,6 +51,16 @@ Item {
     return root.pinnedList.indexOf(String(id || "")) !== -1
   }
 
+  // Tab fills follow the bar background: solid in mode 0, semi-transparent
+  // (half alpha) in modes 1 and 2. Tabs never go invisible, so their content
+  // and borders stay readable even when the bar itself is invisible (mode 2).
+  // Applied to fill colours only (never item opacity) so dot, text, pin,
+  // context-bar fill and the current/chosen borders keep full opacity.
+  function fade(c) {
+    var f = root.bgMode === 0 ? 1.0 : 0.5
+    return Qt.rgba(c.r, c.g, c.b, c.a * f)
+  }
+
   readonly property string scriptPath: Quickshell.env("HOME") + "/.config/omarchy/plugins/claude-sessions/claude-sessions-list"
   readonly property color accent: Commons.Color.accent
   readonly property color urgent: Commons.Color.urgent
@@ -692,7 +702,7 @@ Item {
                 height: tabs.height - Style.space(6)
                 y: Style.space(3)
                 radius: Style.cornerRadius
-                color: current ? Commons.Color.menu.selectedBackground : Qt.lighter(Commons.Color.menu.background, 1.25)
+                color: root.fade(current ? Commons.Color.menu.selectedBackground : Qt.lighter(Commons.Color.menu.background, 1.25))
                 // Current conversation: filled highlight. Wheel-chosen: a thicker
                 // accent outline, distinct from the filled current highlight.
                 border.width: chosen ? 2 : (current ? 1 : 0)
@@ -785,7 +795,7 @@ Item {
                       visible: tab.pinned
                       // Nerd Font Material Design "pin" (U+F0403); the menu font
                       // is a Nerd Font (same family the chevron glyph uses).
-                      text: "󰀃"
+                      text: "󰐃"
                       textFormat: Text.PlainText
                       font.family: Style.font.menuFamily
                       font.pixelSize: Style.font.caption
@@ -797,7 +807,7 @@ Item {
                     width: parent.width
                     height: Style.space(3)
                     radius: height / 2
-                    color: Commons.Color.menu.selectedBackground
+                    color: root.fade(Commons.Color.menu.selectedBackground)
                     visible: tab.frac !== null
 
                     Rectangle {
