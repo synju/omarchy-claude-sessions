@@ -160,8 +160,8 @@ Item {
     }
 
     root.opened = true
-    // Load the daily state first so the first usage parse sees the stored
-    // baselines instead of taking itself for a first run.
+    // Load the stored daily state (written by the top bar service) and the
+    // current usage so the Today bars are ready on open.
     dailyFile.reload()
     usageFile.reload()
     root.refresh()
@@ -351,7 +351,6 @@ Item {
     } catch (e) {
       root.apiData = null
     }
-    root.syncDaily()
   }
 
   function parseDaily(txt) {
@@ -361,21 +360,15 @@ Item {
     } catch (e) {
       root.dailyStored = null
     }
-    root.syncDaily()
+    root.recomputeBaselines()
   }
 
-  // Recompute today's baselines from the current usage and the stored state,
-  // then persist the state file only when a baseline, day, week or weekly
-  // percent actually moved. Safe to call on open, on a usage change and on each
-  // tick; a steady tick with unchanged usage writes nothing.
-  function syncDaily() {
-    if (!root.apiData || !root.apiData.raw || !Array.isArray(root.apiData.raw.limits)) return
-    var res = Model.updateDaily(root.dailyStored, root.apiData.raw.limits, root.nowMs)
-    root.dailyBaselines = res.baselines
-    if (res.changed) {
-      root.dailyStored = res.state
-      dailyFile.setText(JSON.stringify(res.state))
-    }
+  // Reader only: derive today's baselines from the daily state the top bar
+  // service writes. The modal no longer computes or persists that state (single
+  // writer), so this just maps the stored baselines; a missing/corrupt file
+  // yields {} and the Today bars read 0.
+  function recomputeBaselines() {
+    root.dailyBaselines = Model.baselinesFromStored(root.dailyStored)
   }
 
   function move(direction) {
@@ -426,9 +419,6 @@ Item {
     running: root.opened
     onTriggered: {
       root.nowMs = Date.now()
-      // Catches a local-day rollover while the modal stays open; writes nothing
-      // unless something actually changed.
-      root.syncDaily()
       root.refresh()
     }
   }
@@ -465,19 +455,20 @@ Item {
     onFileChanged: reload()
   }
 
-  // The daily-baseline state we own. Not watched (we are the only writer): it is
-  // reloaded on open and rewritten by syncDaily when a baseline moves. A missing
-  // or corrupt file parses to null, which updateDaily treats as a first run, so
-  // it can never break the modal.
+  // The daily-baseline state, written by the always-running top bar service
+  // (single writer). The modal only reads it: watched so an update from the top
+  // bar refreshes the Today bars live, and reloaded on open. A missing or
+  // corrupt file parses to null, so the Today bars read 0 and the modal still
+  // works.
   FileView {
     id: dailyFile
     path: Quickshell.env("HOME") + "/.cache/claude-sessions/daily-usage.json"
     blockLoading: true
-    watchChanges: false
-    atomicWrites: true
+    watchChanges: true
     printErrors: false
     onLoaded: root.parseDaily(text())
-    onLoadFailed: { root.dailyStored = null; root.syncDaily() }
+    onLoadFailed: { root.dailyStored = null; root.recomputeBaselines() }
+    onFileChanged: reload()
   }
 
   // Run the stashed activation once the overlay layer has actually unmapped.
@@ -830,7 +821,7 @@ Item {
               readonly property color fillColor: barItem.modelData.urgent ? root.urgent : root.accent
               // Today's usage against one day's safe share, from this kind's
               // baseline for today (or empty until the state has loaded).
-              readonly property var today: Model.todayBar(root.dailyBaselines[barItem.modelData.kind], barItem.modelData.pct)
+              readonly property var today: Model.todayBar(root.dailyBaselines[barItem.modelData.kind], barItem.modelData.pctPrecise)
               readonly property color todayFill: barItem.today.urgent ? root.urgent : root.accent
 
               Item {

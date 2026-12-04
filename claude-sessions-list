@@ -1,11 +1,15 @@
 #!/usr/bin/env bash
 # claude-sessions-list: print ONE line, a JSON array of
-#   {id, title, la, lfa, ctx_used, ctx_size,
+#   {id, title, la, lfa, pinned, ctx_used, ctx_size,
 #    busy, turn_busy, agent_busy, fg_agent_busy, cmd_busy}
 # where lfa is lastFocusedAt (epoch ms, null when the session carries none); it
 # is passed straight through for the overlay's most-recently-focused ordering.
 # for the Claude desktop app's Code conversations that are NOT archived and
 # whose lastActivityAt is within the last 24 hours, newest first.
+#
+# pinned is true when the conversation's sessionId is listed in pinned.json
+# (under the cache dir). Pinned conversations are always included, in both modes,
+# even past the 24 h window and the mtime pre-filter; see PINNED_FILE below.
 #
 # With --all as the first argument, instead print EVERY non-archived conversation
 # (any age), newest first, but cheaply: ctx is null and busy reflects only the
@@ -92,6 +96,27 @@ fi
 
 # Best effort cache dir; disable caching (recompute every time) if unavailable.
 mkdir -p "$CACHE_DIR" 2>/dev/null || CACHE_DIR=""
+
+# Pinned conversations: ids listed in pinned.json under the cache dir. These are
+# kept regardless of the 24 h activity filter AND the mtime pre-filter, and each
+# emitted row is tagged pinned:true/false. Read once here into a jq array
+# (PINNED_JSON, passed to the per-file filter) and a basename set (PINNED_SET,
+# for the pre-filter bypass; a file's basename is its sessionId). Ids are
+# validated ^local_[A-Za-z0-9-]+$ inside jq; a missing or corrupt file means no
+# pins. Uses the same cache base as CACHE_DIR but its own path, so it survives
+# CACHE_DIR being blanked when the dir is unwritable.
+PINNED_FILE="${CLAUDE_SESSIONS_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/claude-sessions}/pinned.json"
+PINNED_JSON="[]"
+declare -A PINNED_SET
+if [ -r "$PINNED_FILE" ]; then
+  pj=$(jq -c '[ .[]? | select(type == "string") | select(test("^local_[A-Za-z0-9-]+$")) ]' "$PINNED_FILE" 2>/dev/null)
+  if [ -n "$pj" ] && [ "$pj" != "null" ]; then
+    PINNED_JSON="$pj"
+    while IFS= read -r pid; do
+      [ -n "$pid" ] && PINNED_SET["$pid"]=1
+    done < <(printf '%s' "$pj" | jq -r '.[]' 2>/dev/null)
+  fi
+fi
 
 # Parse a transcript and echo "USED SIZE": two integers, or "null null" when
 # there is no usable assistant line. tail bounds the read to the last 300 lines
@@ -508,15 +533,23 @@ lines=""
 for f in "${files[@]}"; do
   [ -r "$f" ] || continue
   # Skip files too old to possibly qualify (see REF above), without a jq startup.
-  [ -n "$REF" ] && [ "$f" -ot "$REF" ] && continue
+  # A pinned conversation is kept regardless of age, so it bypasses this skip:
+  # the file's basename is its sessionId, so the pinned set is keyed by it.
+  # Parameter expansion only, no per-file subprocess.
+  if [ -n "$REF" ] && [ "$f" -ot "$REF" ]; then
+    bn=${f##*/}; bn=${bn%.json}
+    [ -n "${PINNED_SET[$bn]:-}" ] || continue
+  fi
   # One jq per session file: emit, TAB-separated, the transcript id, both CLI
   # ids, the prior CLI ids (comma-joined), the turn_busy flag, the host id
   # (sessionId, for the proc gate's host match), then the base object last.
   # Paths/ids never contain tabs, and tojson escapes any tab inside the title, so
   # the base object (last field) is tab-safe.
-  row=$(jq -r --argjson cut "$cutoff" '
-    select((.isArchived // false) == false)
-    | select((.lastActivityAt // 0) >= $cut)
+  row=$(jq -r --argjson cut "$cutoff" --argjson pinned "$PINNED_JSON" '
+    (.sessionId // "") as $sid
+    | (($pinned | index($sid)) != null) as $isPinned
+    | select((.isArchived // false) == false)
+    | select($isPinned or ((.lastActivityAt // 0) >= $cut))
     | (.lastAssistantCliSessionId // .cliSessionId // "")
       + "\t" + (.cliSessionId // "")
       + "\t" + (.lastAssistantCliSessionId // "")
@@ -527,7 +560,8 @@ for f in "${files[@]}"; do
       + "\t" + (.sessionId // "")
       + "\t" + ( { id: (.sessionId // ""), title: (.title // ""),
                    la: (.lastActivityAt // 0),
-                   lfa: (.lastFocusedAt // null) } | tojson )
+                   lfa: (.lastFocusedAt // null),
+                   pinned: $isPinned } | tojson )
   ' "$f" 2>/dev/null) || continue
   [ -n "$row" ] || continue
 

@@ -41,6 +41,10 @@ function decorate(list) {
       agent_busy: (e.agent_busy === true),
       fg_agent_busy: (e.fg_agent_busy === true),
       cmd_busy: (e.cmd_busy === true),
+      // Pinned flag from the helper script (pinned.json). Carried through so the
+      // top bar can light a pin icon even before its own pinned.json reader has
+      // loaded; the top bar is the writer, so its live set wins once present.
+      pinned: (e.pinned === true),
       // Carried straight through from the helper script (int or null); the
       // delegate turns them into a bar via ctxFraction / ctxUrgent.
       ctx_used: (e.ctx_used === undefined ? null : e.ctx_used),
@@ -228,6 +232,17 @@ function barLabel(limit) {
   return ""
 }
 
+// The percent to use for day-over-day tracking and the Today delta: a limit's
+// percent_precise (0..100 with decimals) when it is present and numeric, else
+// its integer percent. null when neither is a finite number.
+function limitPercent(l) {
+  if (!l || typeof l !== "object") return null
+  var p = Number(l.percent_precise)
+  if (isFinite(p)) return p
+  p = Number(l.percent)
+  return isFinite(p) ? p : null
+}
+
 // Usage bars from a parsed ~/.cache/claude-usage/api.json. Only the two weekly
 // limit kinds are shown, weekly_all first then weekly_scoped. Returns [] when
 // the data is missing or malformed so the footer can hide itself.
@@ -242,11 +257,17 @@ function buildBars(apiData, nowMs) {
     var pct = Number(l.percent)
     if (!isFinite(pct)) continue
     pct = Math.max(0, Math.min(100, pct))
+    // Precise percent (decimals) for the Today delta; the displayed weekly
+    // percent stays the integer pct above.
+    var pctP = limitPercent(l)
+    if (pctP === null) pctP = pct
+    pctP = Math.max(0, Math.min(100, pctP))
     var rms = parseIso(l.resets_at)
     var bar = {
       kind: l.kind,
       label: barLabel(l),
       pct: pct,
+      pctPrecise: pctP,
       resetsAtMs: rms,
       resetText: resetText(rms, nowMs),
       urgent: pct >= 80
@@ -299,7 +320,11 @@ function todayBar(baseline, current) {
     if (used < 0) used = 0
   }
   var fraction = used / DAILY_SHARE
-  var n = Math.round(fraction * 100)
+  // Percent of today's safe share used. Shown with one decimal while under
+  // 10% (e.g. "3.5% of today"), as a whole number from 10% up.
+  var val = fraction * 100
+  var n = Math.round(val)
+  var shown = (val < 10) ? (Math.round(val * 10) / 10).toFixed(1) : String(n)
   return {
     used: used,
     fraction: fraction,
@@ -307,7 +332,7 @@ function todayBar(baseline, current) {
     pct: n,
     urgent: fraction > 1,
     label: todayLabelText(),
-    valueText: n + "% of today"
+    valueText: shown + "% of today"
   }
 }
 
@@ -355,8 +380,8 @@ function updateDaily(stored, limits, nowMs) {
   for (var i = 0; i < list.length; i++) {
     var l = list[i]
     if (!l || (l.kind !== "weekly_all" && l.kind !== "weekly_scoped")) continue
-    var pct = Number(l.percent)
-    if (!isFinite(pct)) continue
+    var pct = limitPercent(l)
+    if (pct === null) continue
     var resets = String(l.resets_at || "")
     var old = (prev[l.kind] && typeof prev[l.kind] === "object") ? prev[l.kind] : null
     var baseline
@@ -388,4 +413,23 @@ function updateDaily(stored, limits, nowMs) {
     }
   }
   return { state: next, baselines: baselines, changed: changed }
+}
+
+// Reader-side helper for the modal, which no longer computes or writes the
+// daily state (the always-running top bar owns that now). Pull each weekly
+// kind's stored baseline out of the parsed daily-usage.json state as a
+// { kind -> baseline } map; entries missing or without a finite baseline are
+// skipped, so a missing/corrupt file yields {} and the Today bars read 0.
+function baselinesFromStored(stored) {
+  var out = {}
+  if (!stored || typeof stored !== "object" || Array.isArray(stored)) return out
+  var kinds = ["weekly_all", "weekly_scoped"]
+  for (var i = 0; i < kinds.length; i++) {
+    var e = stored[kinds[i]]
+    if (e && typeof e === "object") {
+      var b = Number(e.baseline)
+      if (isFinite(b)) out[kinds[i]] = b
+    }
+  }
+  return out
 }

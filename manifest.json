@@ -6,10 +6,12 @@
   "author": "local",
   "description": "Overlay of recent Claude Code conversations with busy/idle status and usage bars",
   "kinds": [
-    "overlay"
+    "overlay",
+    "service"
   ],
   "keepLoaded": true,
   "entryPoints": {
-    "overlay": "ClaudeSessions.qml"
+    "overlay": "ClaudeSessions.qml",
+    "service": "ClaudeTopBar.qml"
   }
 }
