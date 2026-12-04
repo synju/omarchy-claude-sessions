@@ -99,7 +99,11 @@ Item {
     for (var j = 0; j < root.order.length; j++) known[root.order[j]] = true
     var fresh = list.filter(function(r) { return !known[r.id] }).map(function(r) { return r.id })
     var kept = root.order.filter(function(id) { return byId[id] })
-    var next = fresh.concat(kept)
+    // Pinned tabs sit first, in their own dragged order; new conversations go
+    // first among the unpinned ones, just right of the pins.
+    var pins = kept.concat(fresh).filter(function(id) { return root.isPinned(id) })
+    var rest = fresh.concat(kept).filter(function(id) { return !root.isPinned(id) })
+    var next = pins.concat(rest)
     if (JSON.stringify(next) !== JSON.stringify(root.order)) {
       root.order = next
       orderFile.setText(JSON.stringify(next) + "\n")
@@ -126,6 +130,21 @@ Item {
     root.order = next
     orderFile.setText(JSON.stringify(next) + "\n")
     root.computeRows()
+  }
+
+  // Finish a drag reorder: persist the new order and rebuild (move), then release
+  // the refresh hold and fold in any list held during the drag (endDrag). Both
+  // steps run here, in root's scope, so the tab delegate whose onReleased calls
+  // this is referenced only once. move()'s computeRows() reassigns root.rows,
+  // which makes the Repeater destroy that very delegate mid-handler; a second
+  // `root.` statement back in onReleased would then resolve `root` through the
+  // dead delegate and throw "ReferenceError: root is not defined", skipping
+  // endDrag() and leaving root.dragging stuck true (every later list is held in
+  // pendingJson and the bar freezes). Calling both from one root method avoids
+  // that: once control is inside here, root resolves regardless of the delegate.
+  function finishMove(fromIndex, toIndex) {
+    root.move(fromIndex, toIndex)
+    root.endDrag()
   }
 
   // Index of a row id in the current (ordered) rows, or -1.
@@ -878,8 +897,7 @@ Item {
                       bar.dragIndex = -1
                       bar.dropIndex = -1
                       bar.dragX = 0
-                      root.move(from, to)
-                      root.endDrag()
+                      root.finishMove(from, to)
                     } else {
                       root.activate(tab.modelData.id)
                     }
